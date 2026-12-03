@@ -24,6 +24,12 @@ Verify each archive with its minisign signature using the key in the install gui
 
 Check the [Cutex installation guide](https://github.com/senxiu-official/cutex-desktop/blob/release/docs/install/AGENT-INSTALL.md) for system bubblewrap and Linux host requirements. A host policy that blocks the required sandbox features can prevent startup.
 
+## Linux sandbox requirements
+
+The Linux Native 0.172.0-r74 package requires system bubblewrap (`bwrap`), `pidfd_open`
+(Linux 5.3 or newer), and a host policy that permits sandbox startup. AppArmor rules that block
+user namespaces can prevent transparent TCP proxy mode from starting.
+
 ## Source and upstream
 
 The `release` branch currently contains the r70 source and the release workflows. For r74 or a later

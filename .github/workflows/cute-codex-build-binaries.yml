@@ -28,7 +28,7 @@ jobs:
     name: natives ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     # A local Windows build takes about an hour on a desktop machine; GitHub's 4-core runners are slower.
-    timeout-minutes: 300
+    timeout-minutes: ${{ matrix.platform == 'darwin-arm64' && 360 || 300 }}
     strategy:
       fail-fast: false
       matrix:

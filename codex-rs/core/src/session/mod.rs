@@ -262,9 +262,17 @@ mod daemon_recovery;
 mod environment;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
+mod external_input;
+mod external_input_dispatch;
+mod external_input_exclusive;
+mod external_input_migration;
+mod external_input_ordered;
+mod external_input_processing;
 mod guardian_checkpoint;
 mod handlers;
 pub(crate) mod inject;
+pub(crate) mod maintenance;
+pub(crate) mod maintenance_execution;
 mod reasoning_effort;
 pub(crate) mod submission;
 pub(crate) use reasoning_effort::RequestEffortUsage;
@@ -294,6 +302,7 @@ pub(crate) mod startup_prewarm;
 mod step_activation;
 pub(crate) mod step_context;
 pub(crate) mod step_settings;
+mod text_terminals;
 mod thread_settings;
 pub(crate) mod time_reminder;
 mod token_budget;
@@ -876,7 +885,7 @@ impl Session {
         if config
             .config_layer_stack
             .requirements()
-            .auto_review_required_for_model(&model)
+            .auto_review_required_for_model_info(&model_info)
             && !trusted_guardian_reviewer
         {
             let permission_profile = config.permissions.effective_permission_profile();
@@ -1187,6 +1196,27 @@ impl Session {
 }
 
 impl SessionIo {
+    /// The host's owner Stop path; this provenance is never a serialized Op flag.
+    pub(crate) async fn submit_owner_interrupt(
+        &self,
+        trace: Option<W3cTraceContext>,
+    ) -> CodexResult<String> {
+        let id = new_submission_id();
+        self.submit_with_id(Box::new(Submission {
+            id: id.clone(),
+            op: Op::Interrupt.into(),
+            owner_stop: true,
+            turn_extension_init: None,
+            trace,
+            parent_turn_id: None,
+            root_turn_id: None,
+            residency_guard: None,
+            message_delivery: None,
+        }))
+        .await?;
+        Ok(id)
+    }
+
     /// Submit the `op` wrapped in a `Submission` with a unique ID.
     pub(crate) async fn submit(
         &self,
@@ -1216,6 +1246,7 @@ impl SessionIo {
         let sub = Submission {
             id: id.clone(),
             op: op.into(),
+            owner_stop: false,
             turn_extension_init,
             trace,
             parent_turn_id,
@@ -1263,6 +1294,7 @@ impl SessionIo {
                 reply: reply_tx,
             },
             trace,
+            owner_stop: false,
             turn_extension_init,
             parent_turn_id: None,
             root_turn_id: None,
@@ -1291,6 +1323,7 @@ impl SessionIo {
             }
             .into(),
             trace,
+            owner_stop: false,
             turn_extension_init,
             parent_turn_id: None,
             root_turn_id: None,
@@ -1701,6 +1734,11 @@ impl Session {
     pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {
         let state = self.state.lock().await;
         state.auto_compact_window_snapshot()
+    }
+
+    pub(crate) async fn auto_compact_window_number(&self) -> u64 {
+        let state = self.state.lock().await;
+        state.auto_compact_window_number()
     }
 
     pub(crate) async fn estimated_tokens_since_last_usage(&self) -> i64 {
@@ -2741,7 +2779,30 @@ impl Session {
     }
 
     /// Persist the event to rollout and send it to clients.
-    pub(crate) async fn send_event(&self, turn_context: &TurnContext, mut msg: EventMsg) {
+    pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        // Complete observed public text before any terminal turn fence, including
+        // the forced-task-abort path after its worker has been dropped.
+        if matches!(&msg, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)) {
+            self.complete_open_text_items(turn_context).await;
+        }
+        let text_terminal = matches!(&msg, EventMsg::ItemCompleted(event)
+            if matches!(event.item, TurnItem::AgentMessage(_) | TurnItem::Reasoning(_)));
+        let _commit = if text_terminal {
+            Some(turn_context.text_terminal_commit.lock().await)
+        } else {
+            None
+        };
+        let mirror_source = self.send_event_inner(turn_context, msg).await;
+        if text_terminal && let Err(error) = self.flush_rollout().await {
+            warn!(%error, "failed to flush full text terminal");
+        }
+        drop(_commit);
+        // Realtime's bounded outbound queue must not hold a terminal commit.
+        self.mirror_committed_event(&mirror_source).await;
+    }
+
+    async fn send_event_inner(&self, turn_context: &TurnContext, mut msg: EventMsg) -> EventMsg {
+        turn_context.open_text_items.lock().await.observe(&msg);
         if let Some((item_id, started_at_ms)) = msg.command_approval_start() {
             // The client can see the command before execution. Keep its first start
             // for the canonical lifecycle events that will be saved in history.
@@ -2807,10 +2868,6 @@ impl Session {
         self.send_event_raw(event).await;
         self.maybe_publish_terminal_agent_result(turn_context, &legacy_source)
             .await;
-        self.maybe_mirror_event_text_to_realtime(&legacy_source)
-            .await;
-        self.maybe_clear_realtime_handoff_for_event(&legacy_source)
-            .await;
 
         let show_raw_agent_reasoning = self.show_raw_agent_reasoning();
         for legacy in legacy_source.as_legacy_events(show_raw_agent_reasoning) {
@@ -2823,6 +2880,14 @@ impl Session {
             };
             self.send_event_raw(legacy_event).await;
         }
+        if let EventMsg::ItemCompleted(completed) = &legacy_source {
+            turn_context
+                .open_text_items
+                .lock()
+                .await
+                .complete(&completed.item.id());
+        }
+        legacy_source
     }
 
     /// Classifies terminal results for native parent delivery and opted-in hosts.
@@ -3136,6 +3201,47 @@ impl Session {
         content_token_count: Option<u64>,
         user_input_extension_data: Option<&BTreeMap<String, Value>>,
     ) {
+        let event = self
+            .completed_item_event(
+                turn_context,
+                item,
+                content_token_count,
+                user_input_extension_data,
+            )
+            .await;
+        self.send_event(turn_context, event).await;
+    }
+
+    /// Caller holds text_terminal_commit across canonical model history and this terminal.
+    pub(crate) async fn emit_turn_item_completed_in_commit(
+        &self,
+        turn: &TurnContext,
+        item: TurnItem,
+        content_token_count: Option<u64>,
+    ) -> EventMsg {
+        let event = self
+            .completed_item_event(
+                turn,
+                item,
+                content_token_count,
+                /*user_input_extension_data*/ None,
+            )
+            .await;
+        self.send_event_inner(turn, event).await
+    }
+
+    pub(crate) async fn mirror_committed_event(&self, event: &EventMsg) {
+        self.maybe_mirror_event_text_to_realtime(event).await;
+        self.maybe_clear_realtime_handoff_for_event(event).await;
+    }
+
+    async fn completed_item_event(
+        &self,
+        turn_context: &TurnContext,
+        item: TurnItem,
+        content_token_count: Option<u64>,
+        user_input_extension_data: Option<&BTreeMap<String, Value>>,
+    ) -> EventMsg {
         record_turn_ttfm_metric(turn_context, &item).await;
         for contributor in self.services.extensions.turn_lifecycle_contributors() {
             contributor
@@ -3162,18 +3268,14 @@ impl Session {
                 );
                 completed_at_ms
             });
-        self.send_event(
-            turn_context,
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                thread_id: self.thread_id,
-                turn_id: turn_context.sub_id.clone(),
-                item,
-                content_token_count,
-                started_at_ms: Some(started_at_ms),
-                completed_at_ms,
-            }),
-        )
-        .await;
+        EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id: self.thread_id,
+            turn_id: turn_context.sub_id.clone(),
+            item,
+            content_token_count,
+            started_at_ms: Some(started_at_ms),
+            completed_at_ms,
+        })
     }
 
     /// Adds an execpolicy amendment to both the in-memory and on-disk policies so future
@@ -4898,7 +5000,7 @@ impl Session {
         server_model: String,
     ) -> bool {
         let turn_context = &step_context.turn;
-        let requested_model = step_context.settings.model_info.slug.clone();
+        let requested_model = step_context.settings.model_info.request_model().to_string();
         let server_model_normalized = server_model.to_ascii_lowercase();
         let requested_model_normalized = requested_model.to_ascii_lowercase();
         if server_model_normalized == requested_model_normalized {
@@ -6079,9 +6181,30 @@ impl Session {
     }
 
     pub(crate) async fn set_total_tokens_full(&self, turn_context: &TurnContext) {
-        if let Some(context_window) = turn_context.model_context_window() {
+        let known_window = turn_context.model_context_window();
+        let recovery_window = known_window.or_else(|| {
+            turn_context
+                .model_info()
+                .runtime_context_window_fallback
+                .map(|window| {
+                    window
+                        .saturating_mul(turn_context.model_info().effective_context_window_percent)
+                        / 100
+                })
+        });
+        if let Some(context_window) = recovery_window {
             let mut state = self.state.lock().await;
+            let reported_window = state
+                .token_info()
+                .and_then(|info| info.model_context_window);
             state.set_token_usage_full(context_window);
+            if known_window.is_none() {
+                // An exhaustion signal forces compaction without inventing reported capacity.
+                if let Some(mut info) = state.token_info() {
+                    info.model_context_window = reported_window;
+                    state.set_token_info(Some(info));
+                }
+            }
         }
         self.send_token_count_event(turn_context).await;
     }
@@ -6225,6 +6348,31 @@ impl Session {
             return;
         };
         turn_state.lock().await.has_memory_citation = true;
+    }
+
+    pub async fn interrupt_task_with_external_gate(self: &Arc<Self>) {
+        self.interrupt_task_with_origin(false).await;
+    }
+
+    pub(crate) async fn interrupt_task_from_owner(self: &Arc<Self>) {
+        self.interrupt_task_with_origin(true).await;
+    }
+
+    async fn interrupt_task_with_origin(self: &Arc<Self>, owner_stop: bool) {
+        let gate = if owner_stop {
+            self.stop_external_input().await
+        } else {
+            self.external_input_gate(true).await
+        };
+        if let Err(err) = gate {
+            warn!(%err, "external input interruption gate could not be persisted; cancelling current work with dispatch still blocked");
+        }
+        info!("interrupt received: abort current task, if any");
+        let had_active_turn = self.active_turn.lock().await.is_some();
+        self.abort_all_tasks(TurnAbortReason::Interrupted).await;
+        if !had_active_turn {
+            self.cancel_mcp_startup();
+        }
     }
 
     pub(crate) fn hooks(&self) -> Arc<Hooks> {
@@ -6388,6 +6536,8 @@ mod elicitation_holders_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+mod presentation;
 
 #[cfg(test)]
 #[path = "world_state_item_tests.rs"]

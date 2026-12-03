@@ -17,6 +17,7 @@ pub(crate) mod network_approval;
 pub(crate) mod orchestrator;
 pub(crate) mod parallel;
 pub(crate) mod registry;
+mod repeated_failures;
 pub(crate) mod router;
 pub(crate) mod runtimes;
 pub(crate) mod sandboxing;
@@ -46,6 +47,14 @@ pub(crate) use executed_tool_calls::is_matching_tool_output;
 pub(crate) use executed_tool_calls::output_call_id;
 pub use multi_agent_tool::MULTI_AGENT_V2_NAMESPACE_DESCRIPTION;
 pub use router::ToolRouter;
+
+/// Returns the turn-stop explanation once a model keeps repeating a refused failing call.
+pub(crate) fn take_repeated_tool_failure_stop(turn_context: &TurnContext) -> Option<String> {
+    turn_context
+        .extension_data
+        .get::<repeated_failures::RepeatedToolFailures>()?
+        .take_stop_request()
+}
 
 /// Legacy boundaries such as hook payloads, telemetry tags, and Responses tool
 /// names still require a single flattened string. Keep comparisons and sorting

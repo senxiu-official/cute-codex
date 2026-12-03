@@ -1209,6 +1209,7 @@ mod tests {
                 .expect("country is valid")
                 .unwrap_or_default(),
             model: "gpt-test".to_string(),
+            instructions: None,
             input: vec![ResponseItem::Message {
                 status: None,
                 encrypted_content: None,

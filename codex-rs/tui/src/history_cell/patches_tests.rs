@@ -75,6 +75,7 @@ fn viewed_image_narrow_summary() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("very-long-screenshot #5.png");
     image::RgbaImage::new(1, 1).save(&path).unwrap();
+    let path = path.canonicalize().unwrap();
     let url = Url::from_file_path(path.canonicalize().unwrap()).unwrap();
     let mut cell = new_view_image_tool_call("view".into(), LegacyAppPathString::from_path(&path));
     cell.link_local_image();

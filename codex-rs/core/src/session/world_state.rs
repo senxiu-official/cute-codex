@@ -288,11 +288,11 @@ impl Session {
             }
             let mut descriptions = BTreeMap::new();
             for environment in environments {
-                let sandbox = environment
-                    .filter(|environment| per_environment || environment.environment().is_remote())
-                    .map(|environment| {
-                        environment.sandbox_context(/*additional_permissions*/ None)
-                    });
+                // Permission text describes executor facts even for the local computer.
+                // Falling back to host path probing here can block a turn on a UNC root.
+                let sandbox = environment.map(|environment| {
+                    environment.sandbox_context(/*additional_permissions*/ None)
+                });
                 let paths = sandbox
                     .as_ref()
                     .map(FileSystemSandboxContext::policy_context);

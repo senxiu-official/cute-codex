@@ -68,6 +68,7 @@ fn turn_context_item(
 ) -> RolloutItem {
     RolloutItem::TurnContext(TurnContextItem {
         turn_id: Some(turn_id.to_string()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,

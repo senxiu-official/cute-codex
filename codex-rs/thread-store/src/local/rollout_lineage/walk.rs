@@ -28,6 +28,7 @@ enum NextRollout {
 
 pub(in crate::local) struct LineageWalk<'a> {
     store: &'a LocalThreadStore,
+    prepare_presentation_index: bool,
     requested_thread_id: ThreadId,
     mode: LineageResolutionMode,
     next: Option<NextRollout>,
@@ -49,6 +50,7 @@ impl<'a> LineageWalk<'a> {
     ) -> Self {
         Self {
             store,
+            prepare_presentation_index: false,
             requested_thread_id,
             mode,
             next: Some(NextRollout::Selected(initial_path)),
@@ -71,6 +73,17 @@ impl<'a> LineageWalk<'a> {
             /*initial_path*/ None,
             /*excluded*/ None,
         )
+    }
+
+    /// Upgrade derived rows only for segments the SQL pager actually visits.
+    /// Plain lineage resolution remains header-only.
+    pub(in crate::local) fn for_indexed_history_page(
+        store: &'a LocalThreadStore,
+        thread_id: ThreadId,
+    ) -> Self {
+        let mut walk = Self::for_history_page(store, thread_id);
+        walk.prepare_presentation_index = true;
+        walk
     }
 
     /// Opens all remaining ancestors, oldest first in the resulting lineage.
@@ -203,13 +216,17 @@ impl<'a> LineageWalk<'a> {
             return Err(malformed_lineage(requested_thread_id, "cycle detected"));
         }
         self.next = bounds.parent.map(NextRollout::Parent);
-        self.segments.push(RolloutLineageSegment {
+        let segment = RolloutLineageSegment {
             rollout_id,
             rollout_path,
             start_ordinal: bounds.start_ordinal,
             end,
             hides_parent: bounds.hides_parent,
-        });
+        };
+        if self.prepare_presentation_index {
+            segment.ensure_presentation_index(store).await?;
+        }
+        self.segments.push(segment);
         Ok(true)
     }
 }

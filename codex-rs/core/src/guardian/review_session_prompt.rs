@@ -59,17 +59,25 @@ pub(super) async fn build_guardian_prompt_items(
         reviewed_node_repl_evidence_sequence,
     )
     .await?;
-    let context_window = model_info.resolved_context_window().map(|supported| {
+    let nominal_window = if params.spawn_config.model_context_settings_v1 {
+        model_info.budget_context_window()
+    } else {
+        model_info.resolved_context_window()
+    };
+    let context_window = nominal_window.map(|supported| {
         params
             .spawn_config
-            .model_context_window
+            .legacy_context_window_override()
             .unwrap_or(supported)
             .min(supported)
             .saturating_mul(model_info.effective_context_window_percent.clamp(0, 100))
             / 100
     });
-    let context_window =
-        context_window.filter(|limit| *limit > 0 && model_info.origin != ModelOrigin::Synthetic);
+    let context_window = context_window.filter(|limit| {
+        *limit > 0
+            && (params.spawn_config.model_context_settings_v1
+                || model_info.origin != ModelOrigin::Synthetic)
+    });
     let image_mode = ImagePreparationMode::for_model(&params.spawn_config.features, model_info);
     let history_tokens = if context_window.is_some() && collected.sections.has_images() {
         let base_instructions = reviewer.session.get_base_instructions().await;
@@ -83,8 +91,9 @@ pub(super) async fn build_guardian_prompt_items(
     let image_preparer = ReviewImagePreparer {
         model_info,
         mode: image_mode,
+        restore_error: std::sync::Mutex::new(None),
     };
-    codex_guardian_reviewer::compose_guardian_prompt_with_preparation(
+    let result = codex_guardian_reviewer::compose_guardian_prompt_with_preparation(
         collected.sections,
         &collected.profile,
         mode,
@@ -101,12 +110,17 @@ pub(super) async fn build_guardian_prompt_items(
             estimate_tokens: crate::context_manager::estimate_item_token_count,
         },
     )
-    .await
+    .await;
+    if let Some(error) = image_preparer.restore_error.into_inner().unwrap() {
+        return Err(error.into());
+    }
+    result
 }
 
 struct ReviewImagePreparer<'a> {
     model_info: &'a ModelInfo,
     mode: ImagePreparationMode,
+    restore_error: std::sync::Mutex<Option<std::io::Error>>,
 }
 
 impl codex_guardian_context::SyncImagePreparer for ReviewImagePreparer<'_> {
@@ -121,6 +135,17 @@ impl codex_guardian_context::SyncImagePreparer for ReviewImagePreparer<'_> {
             detail => detail,
         };
         match image {
+            ImageReference::Saved { .. } => {
+                let restored = match codex_protocol::saved_image::hydrate(image) {
+                    Ok(restored) => restored,
+                    Err(error) => {
+                        *self.restore_error.lock().unwrap() = Some(error);
+                        return None;
+                    }
+                };
+                self.prepare(&restored, detail)
+                    .map(|value| Cow::Owned(value.into_owned()))
+            }
             ImageReference::Inline { image_url } => {
                 match resize_image(image_url, detail, self.mode) {
                     Ok(Some(prepared)) => Some(Cow::Owned(ImageReference::Inline {

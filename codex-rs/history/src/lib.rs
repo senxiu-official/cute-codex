@@ -413,6 +413,7 @@ impl Borrow<ResponseItem> for ResponseItemEnvelope {
 /// Persisted rollout item used by core history and rollout storage.
 #[derive(Debug, Clone)]
 pub enum RolloutItem {
+    ExternalInput(codex_protocol::external_input_record::Record),
     SessionMeta(Box<SessionMetaLine>),
     /// Complete dynamic-tool catalog for subsequent model steps, including an empty catalog.
     DynamicToolsUpdated {

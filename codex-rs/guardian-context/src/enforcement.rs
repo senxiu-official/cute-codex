@@ -325,7 +325,7 @@ impl ComposedContext {
     /// identity and each retained item's selection policy.
     pub fn retain_images(
         &mut self,
-        mut admit: impl FnMut(&ImageReference, &mut Option<ImageDetail>) -> bool,
+        mut admit: impl FnMut(&mut ImageReference, &mut Option<ImageDetail>) -> bool,
     ) {
         for section in &mut self.sections {
             retain_content(section, &mut self.truncations, |_, item| match item {

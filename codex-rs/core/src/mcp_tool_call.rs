@@ -1775,11 +1775,11 @@ async fn prepare_mcp_tool_approval(
         return McpToolApprovalRequirement::Remembered;
     }
 
-    let approvals_reviewer = connectors::mcp_approvals_reviewer_from_layers(
+    let approvals_reviewer = connectors::mcp_approvals_reviewer_for_model(
         &config.config_layer_stack,
         turn_context.config.config_layer_stack.requirements(),
         requested_reviewer,
-        Some(step_context.settings.model_info.slug.as_str()),
+        &step_context.settings.model_info,
         &invocation.server,
         metadata.connector_id.as_deref(),
         metadata.link_id.as_deref(),

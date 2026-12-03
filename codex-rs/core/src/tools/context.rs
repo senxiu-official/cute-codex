@@ -53,6 +53,8 @@ pub(crate) struct ToolCallState {
     pub(crate) handler_started_at: OnceLock<Instant>,
     pub(crate) delivered_assistant_message: OnceLock<String>,
     pub(crate) invocation: crate::agent::host::InvocationReservation,
+    pub(crate) maintenance_execution:
+        std::sync::Mutex<Option<crate::session::maintenance_execution::ExecutionPermit>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

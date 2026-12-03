@@ -85,6 +85,12 @@ impl RollbackPlan {
         ) {
             return Ok(None);
         }
+        if matches!(
+            &line.item,
+            RolloutItem::EventMsg(EventMsg::PresentationAppended(_))
+        ) {
+            return Ok(Some(line));
+        }
         // A rolled-back turn can still own the empty checkpoint that keeps cold resume from
         // replaying older history.
         if let Some(compacted) = self.compacted_items.get(&record_index) {
@@ -292,7 +298,9 @@ impl RollbackPlanner {
             RolloutItem::TokenUsageRecord(record) => {
                 self.assign_targeted_record(index, Some(record.turn_id.as_str()));
             }
-            RolloutItem::WorldState(_) | RolloutItem::RealtimeItem(_) => {}
+            RolloutItem::ExternalInput(_)
+            | RolloutItem::WorldState(_)
+            | RolloutItem::RealtimeItem(_) => {}
             RolloutItem::RetainedContext(codex_rollout::RetainedContextEvent::VerifiedAnswer {
                 answer,
                 acceptance_order,
@@ -592,6 +600,9 @@ fn user_response_matches_event(content: &[ContentItem], event: &UserMessageEvent
                     image_order.push(UserMessageImageKind::File);
                     file_ids.push(file_id.as_str());
                 }
+                // A saved local reference cannot prove equality with a legacy
+                // inline event without loading pixels; refuse ambiguous matching.
+                ImageReference::Saved { .. } => return false,
             },
             ContentItem::InputAudio { audio: reference } => audio.push(reference),
             ContentItem::OutputText { .. } => return false,

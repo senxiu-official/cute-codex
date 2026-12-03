@@ -16,7 +16,10 @@ pub(crate) mod rejected_audio;
 #[path = "history_user_authorization.rs"]
 mod user_authorization;
 
+use super::generated_image_history;
+use super::generated_image_history::PutAwayImageKey;
 use crate::context::BaseInstructionsFragment;
+
 use crate::context::ContextualUserFragment;
 use crate::context::ModelSwitchInstructions;
 use crate::context::is_guardian_context_message;
@@ -81,6 +84,7 @@ use codex_utils_output_truncation::with_serialization_allowance;
 use codex_utils_string::serialized_json_bytes;
 use image::ImageReader;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -152,6 +156,9 @@ pub(crate) struct ContextManager {
     /// World-state comparison checkpoint. After compaction this may contain only
     /// extension metadata, with model-visible context still awaiting reinjection.
     world_state_baseline: Option<WorldStateSnapshot>,
+    /// cute-codex: generated images sent to the model as a text placeholder naming their saved
+    /// file (`generated_image_history_*` config). Raw items keep the images.
+    put_away_images: Arc<HashSet<PutAwayImageKey>>,
 }
 
 impl std::fmt::Debug for ContextManager {
@@ -341,6 +348,7 @@ impl ContextManager {
             last_model_output_item_count: None,
             reference_context_item: None,
             world_state_baseline: None,
+            put_away_images: Arc::default(),
         }
     }
 
@@ -781,6 +789,7 @@ impl ContextManager {
         input_modalities: &[InputModality],
         image_store: &dyn AttachmentStore,
     ) -> Vec<ResponseItemEnvelope> {
+        self.apply_put_away_image_placeholders();
         self.normalize_history(input_modalities);
         replace_unresolvable_media_files(
             Arc::make_mut(&mut self.items)
@@ -791,6 +800,68 @@ impl ContextManager {
         .await;
         self.project_file_audio_for_prompt();
         Arc::unwrap_or_clone(self.items)
+    }
+
+    /// cute-codex: once more than `max_inline` generated images with a saved file are still
+    /// inline, puts away every such image that is not among the newest `keep` images of the
+    /// history. Returns how many images were newly put away. Called once at turn start.
+    pub(crate) fn put_away_generated_images(&mut self, max_inline: usize, keep: usize) -> usize {
+        let mut put_away = HashSet::clone(&self.put_away_images);
+        let added = generated_image_history::put_away(
+            self.items.iter().map(|envelope| &envelope.item),
+            &mut put_away,
+            max_inline,
+            keep,
+        );
+        if added > 0 {
+            self.put_away_images = Arc::new(put_away);
+        }
+        added
+    }
+
+    fn apply_put_away_image_placeholders(&mut self) {
+        if self.put_away_images.is_empty() {
+            return;
+        }
+        let put_away = Arc::clone(&self.put_away_images);
+        let affected: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, envelope)| {
+                !generated_image_history::put_away_parts(&envelope.item, &put_away).is_empty()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        let items = Arc::make_mut(&mut self.items);
+        for index in affected {
+            generated_image_history::apply_placeholders(&mut items[index].item, &put_away);
+        }
+    }
+
+    /// Token estimate for one item as sent to the model, with put-away images as placeholders.
+    fn estimate_prompt_item_token_count(&self, item: &ResponseItem) -> i64 {
+        if self.put_away_images.is_empty() {
+            return estimate_item_token_count_with_audio(item, &self.file_audio_durations);
+        }
+        let parts = generated_image_history::put_away_parts(item, &self.put_away_images);
+        if parts.is_empty() {
+            return estimate_item_token_count_with_audio(item, &self.file_audio_durations);
+        }
+        let mut bytes =
+            estimate_response_item_model_visible_bytes(item, &self.file_audio_durations);
+        for (_, path, part) in parts {
+            if let FunctionCallOutputContentItem::InputImage { image, detail } = part {
+                bytes = bytes.saturating_sub(estimate_image_reference_bytes(image, *detail));
+            }
+            bytes = bytes.saturating_add(text_bytes(
+                &generated_image_history::put_away_image_placeholder(path),
+            ));
+        }
+        approx_tokens_from_byte_count_i64(bytes)
     }
 
     /// Applies the file-audio request projection to a normalized snapshot whose
@@ -904,9 +975,7 @@ impl ContextManager {
         let items_tokens = self
             .items
             .iter()
-            .map(|envelope| {
-                estimate_item_token_count_with_audio(&envelope.item, &self.file_audio_durations)
-            })
+            .map(|envelope| self.estimate_prompt_item_token_count(&envelope.item))
             .fold(0i64, i64::saturating_add);
 
         Some(base_tokens.saturating_add(items_tokens))
@@ -1615,6 +1684,16 @@ pub(crate) fn estimate_image_reference_bytes(
 ) -> i64 {
     match image {
         ImageReference::Inline { image_url } => estimate_image_bytes(image_url, detail),
+        ImageReference::Saved { saved_image } if detail == Some(ImageDetail::Original) => {
+            let patch = i64::from(ORIGINAL_IMAGE_PATCH_SIZE);
+            let wide = (i64::from(saved_image.width) + patch - 1) / patch;
+            let high = (i64::from(saved_image.height) + patch - 1) / patch;
+            let count = usize::try_from(wide.saturating_mul(high))
+                .unwrap_or(usize::MAX)
+                .min(ORIGINAL_IMAGE_MAX_PATCHES);
+            i64::try_from(approx_bytes_for_tokens(count)).unwrap_or(i64::MAX)
+        }
+        ImageReference::Saved { .. } => RESIZED_IMAGE_BYTES_ESTIMATE,
         ImageReference::File { .. } if detail == Some(ImageDetail::Original) => {
             i64::try_from(approx_bytes_for_tokens(ORIGINAL_IMAGE_MAX_PATCHES)).unwrap_or(i64::MAX)
         }

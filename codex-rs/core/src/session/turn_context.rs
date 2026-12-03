@@ -399,6 +399,8 @@ pub struct TurnContext {
     pub(crate) turn_metadata_state: Arc<TurnMetadataState>,
     pub(crate) extension_data: Arc<codex_extension_api::ExtensionData>,
     pub(crate) turn_timing_state: Arc<TurnTimingState>,
+    pub(crate) text_terminal_commit: Arc<Mutex<()>>,
+    pub(crate) open_text_items: Arc<Mutex<super::text_terminals::OpenTextItems>>,
     pub(crate) terminal_error: Arc<Mutex<Option<ErrorEvent>>>,
     /// Shares the session-owned store; session approvals remain live across turns.
     session_grants: Arc<StdMutex<HashMap<String, AdditionalPermissionProfile>>>,
@@ -488,6 +490,8 @@ impl TurnContext {
             turn_metadata_state,
             extension_data,
             turn_timing_state: Arc::new(TurnTimingState::default()),
+            text_terminal_commit: Arc::default(),
+            open_text_items: Arc::default(),
             terminal_error: Arc::new(Mutex::new(None)),
             session_grants: Arc::clone(&self.session_grants),
             turn_grants: Arc::default(),
@@ -746,7 +750,12 @@ impl TurnContext {
             .auto_review
             .as_ref()
             .and_then(|auto_review| auto_review.ignore_rules.as_ref())
-            .is_some_and(|models| models.contains(&self.model_info().slug));
+            .is_some_and(|models| {
+                models.iter().any(|candidate| {
+                    candidate == &self.model_info().slug
+                        || candidate == self.model_info().request_model()
+                })
+            });
         if self.model_info().model_specialty.as_deref() == Some(MODEL_SPECIALTY_CYBER)
             || ignore_rules
         {
@@ -925,6 +934,8 @@ impl TurnContext {
             turn_metadata_state: self.turn_metadata_state.clone(),
             extension_data: Arc::clone(&self.extension_data),
             turn_timing_state: Arc::clone(&self.turn_timing_state),
+            text_terminal_commit: Arc::clone(&self.text_terminal_commit),
+            open_text_items: Arc::clone(&self.open_text_items),
             terminal_error: Arc::clone(&self.terminal_error),
             session_grants: Arc::clone(&self.session_grants),
             turn_grants: Arc::clone(&self.turn_grants),
@@ -942,6 +953,7 @@ impl TurnContext {
         #[allow(deprecated)]
         let cwd = self.cwd.clone();
         TurnContextItem {
+            owner_input_batch: None,
             turn_id: Some(self.sub_id.clone()),
             root_turn_id: self.turn_metadata_state.root_turn_id(),
             direct_only_tool_namespaces: self
@@ -1195,6 +1207,8 @@ impl Session {
             turn_metadata_state,
             extension_data,
             turn_timing_state: Arc::new(TurnTimingState::default()),
+            text_terminal_commit: Arc::default(),
+            open_text_items: Arc::default(),
             terminal_error: Arc::new(Mutex::new(None)),
             session_grants,
             turn_grants: Arc::default(),

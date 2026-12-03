@@ -72,6 +72,8 @@ def test_generated_files_are_up_to_date(tmp_path, format_output):
     )
 
     after = _snapshot_targets(sdk)
+    for path in GENERATED_TARGETS:
+        assert b"\r" not in (sdk / path).read_bytes(), f"Generated file must use LF: {path}"
     if format_output:
         assert before == after, "Generated files drifted after regeneration"
     else:

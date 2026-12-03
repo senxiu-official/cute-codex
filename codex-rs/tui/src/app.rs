@@ -296,6 +296,7 @@ mod startup;
 pub(crate) mod startup_bootstrap;
 mod startup_prompts;
 mod startup_warnings;
+pub(crate) mod status_preferences;
 pub(crate) mod thread_attachment;
 mod thread_event_buffer;
 mod thread_events;
@@ -907,6 +908,11 @@ impl App {
         crate::markdown_render::preferences::set_document_links(
             self.transcript_view.document_links,
         );
+        if matches!(&event, TuiEvent::Paste(_))
+            || matches!(&event, TuiEvent::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat))
+        {
+            self.chat_widget.acknowledge_notification_interaction();
+        }
         self.transcript_view
             .sync_patch_approval(self.chat_widget.current_patch_approval());
         // A chooser action must never decide a modal that has not been painted yet.

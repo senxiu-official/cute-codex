@@ -28,6 +28,8 @@ pub enum SuspendTurnOutcome {
 /// Input consumed by a regular turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TurnInput<I = UserInput> {
+    /// Trusted Core reservation for already admitted common external input.
+    ExternalInput,
     UserInput {
         content: Vec<I>,
         client_id: Option<String>,
@@ -103,12 +105,28 @@ impl From<ResponseItem> for InjectedResponseItem {
 }
 
 /// One turn input and the context that follows it through submission.
+#[derive(Clone, Debug)]
+pub struct OwnerInput<I = UserInput> {
+    pub client_user_message_id: String,
+    pub input: Vec<I>,
+}
+
+/// One turn input and the context that follows it through submission.
 ///
 /// Callers choose start-or-steer, idle-start, or steer-only behavior through
 /// the corresponding `CodexThread` method.
 #[derive(Clone, Debug)]
 pub struct TurnInputRequest<I = UserInput> {
+    start_origin: TurnStartOrigin,
     pub input: TurnInput<I>,
+    /// Ordered original owner messages preceding `input`. Some([]) opts into
+    /// atomic idle-only batch admission; None preserves legacy start-or-steer.
+    pub owner_inputs: Option<Vec<OwnerInput<I>>>,
+    /// Per-request, in-process receipt set immediately before durable batch admission.
+    /// This is not wire input and cannot grant admission authority.
+    pub owner_input_batch_admission: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Trusted external envelopes bound to this specific owner-input boundary.
+    pub owner_carries: Vec<crate::external_input::Envelope>,
     /// Optional host-assigned UUID for the Responses message created from [`TurnInput::UserInput`].
     /// Ignored for all other inputs, including raw user-role Responses items.
     pub user_item_uuid: Option<uuid::Uuid>,
@@ -173,7 +191,11 @@ impl<I> TurnInputRequest<I> {
     /// Creates turn input that can be passed to one of the submission methods.
     pub fn new(input: TurnInput<I>) -> Self {
         Self {
+            start_origin: TurnStartOrigin::Explicit,
             input,
+            owner_inputs: None,
+            owner_input_batch_admission: None,
+            owner_carries: Vec::new(),
             user_item_uuid: None,
             user_input_extension_data: BTreeMap::new(),
             thread_settings: ThreadSettingsOverrides::default(),
@@ -182,6 +204,35 @@ impl<I> TurnInputRequest<I> {
             responsesapi_client_metadata: ResponsesApiClientMetadataUpdate::default(),
             trace: None,
         }
+    }
+
+    pub fn with_owner_carries(mut self, envelopes: Vec<crate::external_input::Envelope>) -> Self {
+        self.owner_carries = envelopes;
+        self
+    }
+
+    pub fn with_owner_inputs(mut self, inputs: Option<Vec<OwnerInput<I>>>) -> Self {
+        self.owner_inputs = inputs;
+        self
+    }
+
+    pub fn with_owner_input_batch_admission(
+        mut self,
+        receipt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.owner_input_batch_admission = Some(receipt);
+        self
+    }
+
+    /// Marks a background native dispatch, never inferred from serialized input.
+    /// This type is not serializable and is not a controller RPC authority field.
+    pub fn automatic_start(mut self) -> Self {
+        self.start_origin = TurnStartOrigin::Automatic;
+        self
+    }
+
+    pub fn start_origin(&self) -> TurnStartOrigin {
+        self.start_origin
     }
 
     /// Creates ordinary user input without a client-provided message id.
@@ -241,6 +292,13 @@ impl<I> TurnInputRequest<I> {
         self.trace = trace;
         self
     }
+}
+
+/// Trusted native call-site provenance, independent of message role or text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnStartOrigin {
+    Explicit,
+    Automatic,
 }
 
 /// How Core should route submitted turn input.
@@ -365,6 +423,12 @@ pub enum SteerSubmission {
 /// Why Core did not accept submitted turn input for turn processing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NotSubmittedReason {
+    /// Batch history cannot currently prove safe admission; no admission was attempted.
+    OwnerInputBatchHistoryUnavailable,
+    /// An earlier batch left the session unsafe; this new request was not admitted.
+    OwnerInputBatchRecoveryRequired,
+    /// A prompt hook blocked the entire batch before durable admission.
+    OwnerInputBatchHookBlocked,
     /// New work superseded the expected previous turn of an internal continuation.
     Superseded,
 
@@ -376,6 +440,9 @@ pub enum NotSubmittedReason {
 
     /// `start_turn_if_idle` yielded to higher-priority trigger-turn mailbox input.
     PendingTriggerTurn,
+
+    /// An automatic start cannot release a persisted interruption pause.
+    Interrupted,
 
     /// `start_turn_if_idle` received automatic non-user input for a turn that
     /// would run in Plan mode.

@@ -209,11 +209,15 @@ async fn build_and_install_compaction(
     {
         analytics_details.active_context_tokens_before = Some(usage.input_tokens);
     }
+    let retained_external_inputs = sess
+        .external_input_items_retained_by_compaction(&turn_context.sub_id)
+        .await;
     let (compacted_history, retained_images) = build_v2_compacted_history(
         prompt_input,
         prompt_input_metadata,
         compaction_output,
         sess.features().get(),
+        &retained_external_inputs,
         if sess.enabled(Feature::CompactionImageBudget) {
             RetainedImageBudget::Enabled
         } else {

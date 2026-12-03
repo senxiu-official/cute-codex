@@ -52,6 +52,8 @@ use codex_protocol::turn_input::TurnInputMode;
 type TurnInputRequest = codex_protocol::turn_input::TurnInputRequest<ResolvedUserInput>;
 use codex_protocol::turn_input::TurnInputSubmission;
 use codex_protocol::turn_input::TurnStartOptions;
+use codex_protocol::turn_input::TurnStartOrigin;
+use codex_protocol::user_input::UserInput;
 use codex_user_input::ResolvedUserInput;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -60,9 +62,16 @@ use std::sync::Arc;
 #[path = "turn_input_agent.rs"]
 mod agent;
 
+#[path = "owner_input_batch.rs"]
+mod owner_batch;
+
 #[cfg(test)]
 #[path = "turn_input_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "turn_input_origin_tests.rs"]
+mod origin_tests;
 
 /// Why input is starting a turn; shared by admission and input delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +299,9 @@ async fn handle_inner(
     realtime_handoff_id: Option<uuid::Uuid>,
 ) -> CodexResult<TurnInputSubmission> {
     session.conversation.check_history_recovery()?;
+    if request.request.owner_inputs.is_some() {
+        owner_batch::validate(&request.request, &mode)?;
+    }
     if request.request.start.service_tier.is_some()
         && crate::agent::host::host_child_uses_shared_service_tier(session)
     {
@@ -298,6 +310,33 @@ async fn handle_inner(
                 .into(),
         ));
     }
+    if matches!(request.request.input, SubmittedTurnInput::ExternalInput)
+        && (mode != TurnInputMode::StartIfIdle || !session.has_external_input_work().await)
+    {
+        return Err(CodexErr::InvalidRequest(
+            "no eligible external input reservation".into(),
+        ));
+    }
+    let carries = if request.request.owner_carries.is_empty() {
+        None
+    } else {
+        if !matches!(
+            mode,
+            TurnInputMode::StartOrSteer | TurnInputMode::Steer { .. }
+        ) || !matches!(&request.request.input, SubmittedTurnInput::UserInput { content, .. } if !content.is_empty())
+            || request.request.start_origin() != TurnStartOrigin::Explicit
+        {
+            return Err(CodexErr::InvalidRequest(
+                "ownerCarries requires explicit nonempty owner input".into(),
+            ));
+        }
+        Some(
+            session
+                .reserve_owner_carries(request.request.owner_carries.clone())
+                .await
+                .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?,
+        )
+    };
     if let SubmittedTurnInput::ResponseItem(item)
     | SubmittedTurnInput::AnnotatedResponseItem(AnnotatedResponseItem { item, .. }) =
         &request.request.input
@@ -320,14 +359,34 @@ async fn handle_inner(
     }
     let result = match mode {
         TurnInputMode::StartOrSteer => {
-            start_or_steer(session, request, submission_id, realtime_handoff_id).await
+            if request.request.owner_inputs.is_some() {
+                start_if_idle(
+                    session,
+                    request,
+                    submission_id,
+                    TurnStartKind::User,
+                    None,
+                    realtime_handoff_id,
+                )
+                .await
+            } else {
+                start_or_steer(
+                    session,
+                    request,
+                    submission_id,
+                    realtime_handoff_id,
+                    carries,
+                )
+                .await
+            }
         }
         TurnInputMode::StartIfIdle => {
             let kind = match &request.request.input {
                 SubmittedTurnInput::UserInput { content, .. } if !content.is_empty() => {
                     TurnStartKind::User
                 }
-                SubmittedTurnInput::UserInput { .. }
+                SubmittedTurnInput::ExternalInput
+                | SubmittedTurnInput::UserInput { .. }
                 | SubmittedTurnInput::ResponseItem(_)
                 | SubmittedTurnInput::AnnotatedResponseItem(_)
                 | SubmittedTurnInput::InterAgentCommunication(_) => TurnStartKind::Automatic,
@@ -352,7 +411,8 @@ async fn handle_inner(
                 SubmittedTurnInput::UserInput { content, .. } if content.is_empty() => {
                     request.request.start = session.agent_message_wake_options().await;
                 }
-                SubmittedTurnInput::UserInput { .. }
+                SubmittedTurnInput::ExternalInput
+                | SubmittedTurnInput::UserInput { .. }
                 | SubmittedTurnInput::InterAgentCommunication(_) => {
                     return Err(CodexErr::InvalidRequest(
                         "continuation requires internal response input or an empty wake"
@@ -377,6 +437,7 @@ async fn handle_inner(
                 expected_turn_id,
                 submission_id,
                 realtime_handoff_id,
+                carries,
             )
             .await
         }
@@ -459,7 +520,9 @@ pub(super) async fn start_or_steer(
     request: WithTurnExtensionData<TurnInputRequest>,
     submission_id: String,
     realtime_handoff_id: Option<uuid::Uuid>,
+    carries: Option<Arc<Vec<codex_protocol::external_input::Envelope>>>,
 ) -> CodexResult<TurnInputSubmission> {
+    let explicit_origin = request.request.start_origin() == TurnStartOrigin::Explicit;
     if matches!(
         request.request.input,
         SubmittedTurnInput::InterAgentCommunication(_)
@@ -479,6 +542,8 @@ pub(super) async fn start_or_steer(
         responsesapi_client_metadata,
         ..
     } = request;
+    let is_human = explicit_origin
+        && matches!(&input, SubmittedTurnInput::UserInput { content, .. } if !content.is_empty());
     let has_explicit_input = match &input {
         SubmittedTurnInput::UserInput { content, .. } => !content.is_empty(),
         SubmittedTurnInput::ResponseItem(ResponseItem::FunctionCallOutput {
@@ -515,6 +580,7 @@ pub(super) async fn start_or_steer(
             settings.required_active_final_output_json_schema(),
             responsesapi_client_metadata.clone(),
             input_metadata.clone(),
+            carries.clone(),
         )
         .await
     {
@@ -574,6 +640,15 @@ pub(super) async fn start_or_steer(
                     .await,
                 );
             }
+            if let Some(TurnInput::UserInput { metadata, .. }) = task_input.last_mut() {
+                metadata.owner_carries = carries;
+            }
+            if is_human {
+                session
+                    .external_input_gate(false)
+                    .await
+                    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+            }
             Ok(session
                 .spawn_task(turn_context, task_input, RegularTask::new())
                 .await)
@@ -582,10 +657,6 @@ pub(super) async fn start_or_steer(
     }
 }
 
-#[expect(
-    clippy::await_holding_invalid_type,
-    reason = "the previous turn check and idle reservation must be atomic"
-)]
 async fn start_if_idle(
     session: &Arc<Session>,
     request: WithTurnExtensionData<TurnInputRequest>,
@@ -594,13 +665,22 @@ async fn start_if_idle(
     expected_previous_turn_id: Option<String>,
     realtime_handoff_id: Option<uuid::Uuid>,
 ) -> CodexResult<TurnInputSubmission> {
+    let external_reservation = matches!(request.request.input, SubmittedTurnInput::ExternalInput);
+    let reservation_origin = request.request.start_origin();
+    let explicit_origin = reservation_origin == TurnStartOrigin::Explicit;
     let WithTurnExtensionData {
         mut request,
         turn_extension_init,
     } = request;
-    let input_metadata = user_input_metadata(&mut request, realtime_handoff_id);
+    let mut input_metadata = user_input_metadata(&mut request, realtime_handoff_id);
+    input_metadata.owner_input_batch = request.owner_inputs.is_some();
+    if input_metadata.owner_input_batch {
+        input_metadata.origin = UserInputOrigin::User;
+    }
     let TurnInputRequest {
         mut input,
+        owner_inputs,
+        owner_input_batch_admission,
         thread_settings,
         start,
         additional_context,
@@ -645,33 +725,26 @@ async fn start_if_idle(
         });
     }
 
-    let turn_state = {
-        let mut active_turn = session.active_turn.lock().await;
-        if let Some(expected) = expected_previous_turn_id {
-            let state = session.state.lock().await;
-            // A registered successor already owns this work, even if it is still running.
-            // An unregistered reservation can still fail to start and must be retried.
-            if state.last_started_turn_id.as_ref() != Some(&expected)
-                && (state.last_started_turn_id.is_some() || active_turn.is_none())
-            {
-                return Ok(TurnInputSubmission::NotSubmitted {
-                    reason: NotSubmittedReason::Superseded,
-                });
-            }
-        }
-        if active_turn.is_some() {
-            return Ok(TurnInputSubmission::NotSubmitted {
-                reason: NotSubmittedReason::NotIdle,
-            });
-        }
-        // Idle observers can retry a failed turn. Check before reserving so a permanent
-        // stop cannot create a loop of new turns that never reach the provider.
-        if kind != TurnStartKind::User {
-            session.check_rollout_budget()?;
-        }
-        let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
-        Arc::clone(&active_turn.turn_state)
+    let turn_state = match reserve_idle_turn(
+        session,
+        if external_reservation {
+            IdleReservation::ExternalInput
+        } else {
+            IdleReservation::Origin(reservation_origin)
+        },
+        expected_previous_turn_id.as_deref(),
+    )
+    .await
+    {
+        Ok(turn_state) => turn_state,
+        Err(reason) => return Ok(TurnInputSubmission::NotSubmitted { reason }),
     };
+    if kind != TurnStartKind::User
+        && let Err(error) = session.check_rollout_budget()
+    {
+        session.clear_reserved_idle_turn(&turn_state).await;
+        return Err(error);
+    }
 
     if session.input_queue.has_trigger_turn_mailbox_items().await {
         session.clear_reserved_idle_turn(&turn_state).await;
@@ -697,6 +770,19 @@ async fn start_if_idle(
             return Err(error);
         }
     };
+    if let Some(prefix) = &owner_inputs {
+        match owner_batch::check(session, prefix, &input).await {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                session.clear_reserved_idle_turn(&turn_state).await;
+                return Ok(TurnInputSubmission::NotSubmitted { reason });
+            }
+            Err(error) => {
+                session.clear_reserved_idle_turn(&turn_state).await;
+                return Err(error);
+            }
+        }
+    }
     let turn_context = match settings
         .apply_started(session, submission_id.clone(), kind)
         .await
@@ -713,6 +799,9 @@ async fn start_if_idle(
             return Err(error);
         }
     };
+    let owner_admission = owner_inputs
+        .as_ref()
+        .map(|prefix| (prefix.clone(), input.clone()));
     turn_context
         .turn_metadata_state
         .apply_start_responsesapi_client_metadata(responsesapi_client_metadata);
@@ -720,12 +809,41 @@ async fn start_if_idle(
         .maybe_emit_model_warnings_for_turn(turn_context.as_ref())
         .await;
 
+    if kind == TurnStartKind::User
+        && explicit_origin
+        && let Err(error) = session.external_input_gate(false).await
+    {
+        session.clear_reserved_idle_turn(&turn_state).await;
+        return Err(CodexErr::InvalidRequest(error.to_string()));
+    }
     let mut task_input =
         merge_additional_context_input(session, &turn_context, additional_context).await;
     let sender_messages = capture_sender_user_messages(session, &mut input).await;
     match kind {
         TurnStartKind::User => {
             session.clear_connector_selection().await;
+            if let Some(prefix) = owner_inputs {
+                for owner in prefix {
+                    task_input.push(
+                        pending_turn_input(
+                            session,
+                            SubmittedTurnInput::UserInput {
+                                content: owner.input,
+                                client_id: Some(owner.client_user_message_id),
+                            },
+                            None,
+                            &turn_context.sub_id,
+                            UserInputMetadata {
+                                response_item_uuid: None,
+                                extension_data: BTreeMap::new(),
+                                used_dictation: None,
+                                ..input_metadata.clone()
+                            },
+                        )
+                        .await,
+                    );
+                }
+            }
             task_input.push(
                 pending_turn_input(
                     session,
@@ -739,7 +857,10 @@ async fn start_if_idle(
         }
         TurnStartKind::Automatic | TurnStartKind::Recovery => {
             // Empty automatic user input resumes sampling without a new message.
-            if !matches!(&input, SubmittedTurnInput::UserInput { .. }) {
+            if !matches!(
+                &input,
+                SubmittedTurnInput::UserInput { .. } | SubmittedTurnInput::ExternalInput
+            ) {
                 task_input.push(
                     pending_turn_input(
                         session,
@@ -762,9 +883,171 @@ async fn start_if_idle(
             }
         }
     }
-    Ok(session
-        .start_task(turn_context, task_input, RegularTask::new())
-        .await)
+    let owner_batch_admitted = owner_admission.is_some();
+    if let Some((prefix, carrier)) = owner_admission {
+        match super::turn::preflight_owner_batch_inputs(session, &turn_context, &mut task_input)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                session.clear_reserved_idle_turn(&turn_state).await;
+                return Ok(TurnInputSubmission::NotSubmitted {
+                    reason: NotSubmittedReason::OwnerInputBatchHookBlocked,
+                });
+            }
+            Err(error) => {
+                session.clear_reserved_idle_turn(&turn_state).await;
+                return Err(error);
+            }
+        }
+        // Hook execution can outlive an interrupt that cancels this reservation.
+        if session
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, &turn_state))
+        {
+            return Ok(TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Interrupted,
+            });
+        }
+        if let Some(receipt) = &owner_input_batch_admission {
+            receipt.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Err(error) = owner_batch::admit(session, &turn_context, &prefix, &carrier).await {
+            session.clear_reserved_idle_turn(&turn_state).await;
+            return Err(error);
+        }
+    }
+    let submission = session
+        .start_task_with_reservation(
+            turn_context,
+            task_input,
+            RegularTask::new(),
+            Some(&turn_state),
+        )
+        .await;
+    if owner_batch_admitted {
+        return owner_batch::finish_start(session, &turn_state, submission).await;
+    }
+    Ok(submission)
+}
+
+/// Starts the automatic turn reserved by exclusive ExternalInput admission.
+/// Returns why the reservation was released instead, without starting a turn.
+pub(super) async fn start_reserved_external_input_turn(
+    session: &Arc<Session>,
+    turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
+    submission_id: String,
+) -> CodexResult<Option<NotSubmittedReason>> {
+    if session.input_queue.has_trigger_turn_mailbox_items().await {
+        session.clear_reserved_idle_turn(turn_state).await;
+        session.maybe_start_turn_for_pending_work().await;
+        return Ok(Some(NotSubmittedReason::PendingTriggerTurn));
+    }
+    let settings = PreparedTurnInputSettings::prepare(
+        session,
+        ThreadSettingsOverrides::default(),
+        TurnStartOptions::default(),
+    )
+    .await;
+    let started = match settings {
+        Ok(settings) => {
+            settings
+                .apply_started(session, submission_id, TurnStartKind::Automatic)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let turn_context = match started {
+        Ok(Some(turn_context)) => turn_context,
+        Ok(None) => {
+            session.clear_reserved_idle_turn(turn_state).await;
+            return Ok(Some(NotSubmittedReason::PlanMode));
+        }
+        Err(error) => {
+            session.clear_reserved_idle_turn(turn_state).await;
+            return Err(error);
+        }
+    };
+    session
+        .maybe_emit_model_warnings_for_turn(turn_context.as_ref())
+        .await;
+    let task_input = merge_additional_context_input(session, &turn_context, BTreeMap::new()).await;
+    match session
+        .start_task_with_reservation(
+            turn_context,
+            task_input,
+            RegularTask::new(),
+            Some(turn_state),
+        )
+        .await
+    {
+        TurnInputSubmission::Started { .. } => Ok(None),
+        TurnInputSubmission::NotSubmitted { reason } => {
+            session.clear_reserved_idle_turn(turn_state).await;
+            Ok(Some(reason))
+        }
+        TurnInputSubmission::Steered { .. } | TurnInputSubmission::Accepted => {
+            unreachable!("reserved task start cannot steer or enqueue a follow-up")
+        }
+    }
+}
+
+enum IdleReservation {
+    Origin(TurnStartOrigin),
+    ExternalInput,
+}
+
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "the interruption gate and idle reservation must be one atomic decision"
+)]
+async fn reserve_idle_turn(
+    session: &Session,
+    reservation: IdleReservation,
+    expected_previous_turn_id: Option<&str>,
+) -> Result<Arc<tokio::sync::Mutex<TurnState>>, NotSubmittedReason> {
+    // Same order as external admission. An interrupt cannot slip between the
+    // gate check and active-turn reservation. No public payload chooses origin.
+    let external = session.external_input.lock().await;
+    if external
+        .as_ref()
+        .is_some_and(|r| r.maintenance.blocks_admission())
+    {
+        return Err(NotSubmittedReason::Interrupted);
+    }
+    if matches!(reservation, IdleReservation::ExternalInput)
+        && !external
+            .as_ref()
+            .is_some_and(crate::external_input::Runtime::has_dispatch_work)
+    {
+        return Err(NotSubmittedReason::Interrupted);
+    }
+    if matches!(
+        reservation,
+        IdleReservation::Origin(TurnStartOrigin::Automatic)
+    ) && external
+        .as_ref()
+        .is_some_and(|runtime| runtime.paused || runtime.poisoned)
+    {
+        return Err(NotSubmittedReason::Interrupted);
+    }
+    let mut active_turn = session.active_turn.lock().await;
+    if let Some(expected) = expected_previous_turn_id {
+        let state = session.state.lock().await;
+        if state.last_started_turn_id.as_deref() != Some(expected)
+            && (state.last_started_turn_id.is_some() || active_turn.is_none())
+        {
+            return Err(NotSubmittedReason::Superseded);
+        }
+    }
+    if active_turn.is_some() {
+        return Err(NotSubmittedReason::NotIdle);
+    }
+    let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
+    Ok(Arc::clone(&active_turn.turn_state))
 }
 
 async fn steer(
@@ -773,6 +1056,7 @@ async fn steer(
     expected_turn_id: String,
     submission_id: String,
     realtime_handoff_id: Option<uuid::Uuid>,
+    carries: Option<Arc<Vec<codex_protocol::external_input::Envelope>>>,
 ) -> CodexResult<TurnInputSubmission> {
     let WithTurnExtensionData {
         mut request,
@@ -810,6 +1094,7 @@ async fn steer(
             settings.required_active_final_output_json_schema(),
             responsesapi_client_metadata,
             input_metadata,
+            carries.clone(),
         )
         .await
     {
@@ -835,6 +1120,10 @@ impl Session {
         key: &str,
         value: String,
     ) {
+        let runtime = self.external_input.lock().await;
+        let blocked = runtime
+            .as_ref()
+            .is_some_and(|r| r.poisoned || r.maintenance.blocks_admission());
         let active = self.active_turn.lock().await;
         let Some(turn) = active.as_ref().filter(|turn| turn.finishing.is_none()) else {
             return;
@@ -846,6 +1135,7 @@ impl Session {
         else {
             return;
         };
+        let turn_context = Arc::clone(&task.turn_context);
         let input = self.state.lock().await.additional_context.extend(
             BTreeMap::from([(
                 key.to_owned(),
@@ -855,7 +1145,16 @@ impl Session {
             &task.turn_context.session_telemetry,
             &self.item_id_generator,
         );
-        if !input.is_empty() {
+        if blocked {
+            drop(active);
+            drop(runtime);
+            self.record_annotated_conversation_items(
+                &turn_context,
+                turn_context.model_info(),
+                input,
+            )
+            .await;
+        } else if !input.is_empty() {
             self.input_queue
                 .extend_pending_input_for_turn_state(
                     &turn.turn_state,
@@ -893,6 +1192,13 @@ impl Session {
     pub(crate) async fn reserve_pending_work_turn(
         &self,
     ) -> Option<(Arc<tokio::sync::Mutex<TurnState>>, TurnStartOptions)> {
+        let external = self.external_input.lock().await;
+        if external
+            .as_ref()
+            .is_some_and(|r| r.maintenance.blocks_admission())
+        {
+            return None;
+        }
         let mut active_turn = self.active_turn.lock().await;
         if active_turn.is_some() || self.turn_starts_closed() {
             return None;
@@ -941,6 +1247,13 @@ impl Session {
         &self,
         turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
     ) -> Option<SessionConfiguration> {
+        let external = self.external_input.lock().await;
+        if external
+            .as_ref()
+            .is_some_and(|r| r.maintenance.blocks_admission())
+        {
+            return None;
+        }
         // Discovery can outlive an interrupt or a settings update. Keep cancellation
         // atomic with admission so newly arriving mail can retry a rejected wake.
         let mut active = self.active_turn.lock().await;
@@ -1005,15 +1318,23 @@ impl Session {
         required_final_output_json_schema: Option<&Value>,
         responsesapi_client_metadata: ResponsesApiClientMetadataUpdate,
         input_metadata: UserInputMetadata,
+        carries: Option<Arc<Vec<codex_protocol::external_input::Envelope>>>,
     ) -> Result<(String, String), NotSubmittedReason> {
-        let mut active = loop {
+        let (_external, mut active) = loop {
+            let external = self.external_input.lock().await;
+            if external
+                .as_ref()
+                .is_some_and(|r| r.maintenance.blocks_admission())
+            {
+                return Err(NotSubmittedReason::Interrupted);
+            }
             let active = self.active_turn.lock().await;
             let Some(interrupt) = active
                 .as_ref()
                 .and_then(|turn| turn.sampling_interrupt.as_ref())
                 .filter(|interrupt| interrupt.is_requested())
             else {
-                break active;
+                break (external, active);
             };
             if expected_turn_id.is_some() {
                 return Err(NotSubmittedReason::NoActiveTurn);
@@ -1021,6 +1342,7 @@ impl Session {
             // Start-or-steer can open a new turn once the old terminal event is published.
             let finished = interrupt.finished.clone();
             drop(active);
+            drop(external);
             tokio::select! {
                 () = finished.cancelled() => {}
                 () = self.services.local_agent_runtime.shutdown.cancelled() => return Err(NotSubmittedReason::ServerDraining),
@@ -1084,6 +1406,7 @@ impl Session {
                 client_id: client_id.clone(),
                 metadata: super::UserInputMetadata {
                     acceptance_order: Some(self.reserve_user_input_order().await),
+                    owner_carries: carries,
                     ..input_metadata
                 },
             },
@@ -1168,6 +1491,9 @@ async fn pending_turn_input(
         _ => false,
     };
     match input {
+        SubmittedTurnInput::ExternalInput => {
+            unreachable!("external reservation is consumed at the safe boundary")
+        }
         SubmittedTurnInput::UserInput { content, client_id } => TurnInput::UserInput {
             content,
             client_id,
@@ -1215,3 +1541,7 @@ async fn pending_turn_input(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "owner_carries_tests.rs"]
+mod owner_carries_tests;

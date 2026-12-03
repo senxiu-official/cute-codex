@@ -204,6 +204,108 @@ fn section_estimate_bounds_the_delivered_message() {
     }
 }
 
+fn saved_budget_image(byte_size: u64) -> ImageReference {
+    ImageReference::Saved {
+        saved_image: codex_protocol::saved_image::SavedImage {
+            saved_path: "/missing/never-read/quoted-\"-image.png".into(),
+            mime_type: "image/png".into(),
+            sha256: "0".repeat(64),
+            byte_size,
+            width: 384,
+            height: 768,
+        },
+    }
+}
+
+#[test]
+fn saved_image_message_budget_and_section_cost_equal_inline_without_file_io() {
+    use codex_protocol::models::ImageDetail;
+    for size in 1u64..=9 {
+        let payload = format!(
+            "{}{}",
+            "AAAA".repeat((size / 3) as usize),
+            match size % 3 {
+                1 => "AA==",
+                2 => "AAA=",
+                _ => "",
+            }
+        );
+        let url = format!("data:image/png;base64,{payload}");
+        for detail in [None, Some(ImageDetail::Original), Some(ImageDetail::High)] {
+            let inline = ContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: url.clone(),
+                },
+                detail,
+            };
+            let saved = ContentItem::InputImage {
+                image: saved_budget_image(size),
+                detail,
+            };
+            assert_eq!(content_tokens(&saved), content_tokens(&inline));
+            assert_eq!(
+                estimate_input_tokens(&message(vec![saved.clone()])),
+                estimate_input_tokens(&message(vec![inline.clone()]))
+            );
+            let context = |image| ComposedContext {
+                sections: vec![SectionOutput {
+                    id: "images",
+                    delivery: SectionDelivery::user_content(vec![Budgeted::required(image)]),
+                }],
+                truncations: Vec::new(),
+                enclosing_call: None,
+            };
+            assert_eq!(
+                context(saved).section_costs().collect::<Vec<_>>(),
+                context(inline).section_costs().collect::<Vec<_>>()
+            );
+            assert_eq!(image_reference_bytes(&saved_budget_image(size)), url.len());
+        }
+    }
+}
+
+#[test]
+fn saved_tool_output_budget_preserves_inline_wire_cost() {
+    use serde_json::json;
+    for kind in ["function_call_output", "custom_tool_call_output"] {
+        let inline: ResponseItem = serde_json::from_value(json!({
+            "type":kind,"call_id":"c","output":[{
+                "type":"input_image","image_url":"data:image/png;base64,AA==","detail":"original"
+            }]
+        }))
+        .unwrap();
+        let mut saved = serde_json::to_value(&inline).unwrap();
+        saved["output"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("image_url");
+        let ImageReference::Saved { saved_image } = saved_budget_image(1) else {
+            unreachable!()
+        };
+        saved["output"][0]["saved_image"] = serde_json::to_value(saved_image).unwrap();
+        let saved: ResponseItem = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            estimate_input_tokens(&saved),
+            estimate_input_tokens(&inline)
+        );
+        assert_eq!(
+            estimate_input_tokens_from_serialized_len(
+                &saved,
+                serde_json::to_vec(&saved).unwrap().len()
+            ),
+            estimate_input_tokens(&inline)
+        );
+    }
+}
+
+#[test]
+fn saved_image_url_size_saturates_instead_of_wrapping() {
+    assert_eq!(
+        image_reference_bytes(&saved_budget_image(u64::MAX)),
+        usize::MAX
+    );
+}
+
 #[test]
 fn elastic_section_config_validates_entry_limits() {
     let mut policy = complete_minimum_budget(ElasticBudgetConfig::default());

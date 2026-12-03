@@ -560,7 +560,7 @@ fn image_accounting_preserves_later_eviction_policy() {
         ImageReference::Inline { .. } => Some(Cow::Owned(ImageReference::Inline {
             image_url: "prepared-image".to_owned(),
         })),
-        ImageReference::File { .. } => Some(Cow::Borrowed(image)),
+        ImageReference::File { .. } | ImageReference::Saved { .. } => Some(Cow::Borrowed(image)),
     });
     let mut rejected = context.clone();
     rejected.retain_new_images(&[], |_, _| None);

@@ -16,6 +16,8 @@ pub struct ProviderCapabilities {
     pub web_search: bool,
     pub external_web_access: bool,
     pub remote_compaction: RemoteCompactionSupport,
+    /// Cutex fork: send base instructions in the top-level Responses `instructions` field.
+    pub instructions_field: bool,
 }
 
 impl Default for ProviderCapabilities {
@@ -26,6 +28,7 @@ impl Default for ProviderCapabilities {
             web_search: true,
             external_web_access: true,
             remote_compaction: RemoteCompactionSupport::Unsupported,
+            instructions_field: false,
         }
     }
 }
@@ -50,6 +53,9 @@ impl ProviderCapabilities {
             remote_compaction: overrides
                 .remote_compaction
                 .unwrap_or(defaults.remote_compaction),
+            instructions_field: overrides
+                .instructions_field
+                .unwrap_or(defaults.instructions_field),
             ..defaults
         }
     }

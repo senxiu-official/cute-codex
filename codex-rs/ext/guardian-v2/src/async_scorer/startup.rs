@@ -112,7 +112,9 @@ pub(super) async fn sampler_config(input: &ThreadStartInput<'_, Config>) -> Luna
         codex_core::RequiredCyberAccessPrograms::for_thread(input.thread_store).is_none();
     let luna_model = if let Some(catalog) = input.thread_store.get::<SharedModelsManager>() {
         let mut model_config = input.config.to_models_manager_config();
-        model_config.model_context_window = None;
+        if !model_config.model_context_settings_v1 {
+            model_config.model_context_window = None;
+        }
         Some(catalog.get_model_info(MODEL, &model_config).await)
     } else {
         None
@@ -121,9 +123,11 @@ pub(super) async fn sampler_config(input: &ThreadStartInput<'_, Config>) -> Luna
         luna_model
             .as_ref()
             .map_or(codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS, |model| {
-                codex_guardian_context::effective_input_token_limit(
-                    model, /*configured_window*/ None,
-                )
+                if input.config.model_context_settings_v1 {
+                    codex_guardian_context::resolved_input_token_limit(model)
+                } else {
+                    codex_guardian_context::effective_input_token_limit(model, None)
+                }
             });
     let luna_compaction_hash = luna_model.and_then(|model| model.comp_hash.clone());
     #[expect(clippy::expect_used, reason = "Required thread startup invariant")]

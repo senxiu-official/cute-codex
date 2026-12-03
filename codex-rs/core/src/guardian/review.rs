@@ -162,7 +162,7 @@ pub(super) async fn guardian_review_session_config(
                 )
             })?;
     }
-    if review_model.model != context.model_info.slug {
+    if !spawn_config.model_context_settings_v1 && review_model.model != context.model_info.slug {
         spawn_config.model_context_window = None;
         spawn_config.model_auto_compact_token_limit = None;
     }

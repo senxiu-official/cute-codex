@@ -231,6 +231,12 @@ struct ChatgptAuthState {
 
 const TOKEN_REFRESH_INTERVAL: i64 = 8;
 const CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES: i64 = 5;
+/// Longest wait for another process sharing the auth file to finish its refresh.
+/// A refresh is one bounded IdP request plus a local write, so this is generous.
+const AUTH_REFRESH_FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTH_REFRESH_FILE_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const AUTH_REFRESH_FILE_LOCK_TIMEOUT_MESSAGE: &str =
+    "Timed out waiting for another Codex process to finish refreshing the shared auth file.";
 
 const REFRESH_TOKEN_EXPIRED_MESSAGE: &str = "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.";
 const REFRESH_TOKEN_REUSED_MESSAGE: &str = "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
@@ -1308,6 +1314,7 @@ impl AuthConfig {
     }
 
     pub fn validate(&self) -> std::io::Result<()> {
+        super::selected_file::validate_mode(self.auth_credentials_store_mode)?;
         if self.is_login_method_allowed(ForcedLoginMethod::Api)
             || self.is_login_method_allowed(ForcedLoginMethod::Chatgpt)
         {
@@ -1582,6 +1589,13 @@ fn logout_all_stores(
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> std::io::Result<bool> {
+    if super::selected_file::selected().is_some() {
+        return logout(
+            codex_home,
+            auth_credentials_store_mode,
+            keyring_backend_kind,
+        );
+    }
     if auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
         return logout(
             codex_home,
@@ -1616,9 +1630,12 @@ async fn load_auth(
     cached_auth: Option<&CodexAuth>,
     allowed_auth_modes: Option<&[AuthMode]>,
 ) -> std::io::Result<Option<CodexAuth>> {
+    super::selected_file::validate_mode(auth_credentials_store_mode)?;
+    let allow_other_sources = super::selected_file::selected().is_none();
     let mode_allowed = |mode| allowed_auth_modes.is_none_or(|modes| modes.contains(&mode));
     // API key via env var takes precedence over any other auth method.
-    if enable_codex_api_key_env
+    if allow_other_sources
+        && enable_codex_api_key_env
         && mode_allowed(AuthMode::ApiKey)
         && auth_mode_is_allowed(allowed_login_methods, AuthMode::ApiKey)
         && let Some(api_key) = read_codex_api_key_from_env()
@@ -1628,38 +1645,44 @@ async fn load_auth(
 
     // External ChatGPT auth tokens live in the in-memory (ephemeral) store. Always check this
     // first so external auth takes precedence over any persisted credentials.
-    let ephemeral_storage = create_auth_storage(
-        codex_home.to_path_buf(),
-        AuthCredentialsStoreMode::Ephemeral,
-        AuthKeyringBackendKind::default(),
-    );
-    if let Some(auth_dot_json) = load_stored_auth(ephemeral_storage).await?
-        && auth_mode_is_allowed(allowed_login_methods, auth_dot_json.resolved_mode())
-    {
-        if !mode_allowed(auth_dot_json.resolved_mode()) {
-            return Ok(None);
-        }
-        if let Some(agent_identity) = auth_dot_json.agent_identity.as_ref() {
-            ensure_agent_identity_workspace_allowed(forced_chatgpt_workspace_id, agent_identity)?;
-        }
-        let auth = CodexAuth::from_auth_dot_json(
-            codex_home,
-            auth_dot_json,
+    if allow_other_sources {
+        let ephemeral_storage = create_auth_storage(
+            codex_home.to_path_buf(),
             AuthCredentialsStoreMode::Ephemeral,
-            chatgpt_base_url,
-            keyring_backend_kind,
-            agent_identity_authapi_base_url,
-            auth_route_config,
-            cached_auth,
-        )
-        .await?;
-        if let CodexAuth::PersonalAccessToken(auth) = &auth {
-            ensure_auth_workspace_allowed(forced_chatgpt_workspace_id, auth.account_id())?;
+            AuthKeyringBackendKind::default(),
+        );
+        if let Some(auth_dot_json) = load_stored_auth(ephemeral_storage).await?
+            && auth_mode_is_allowed(allowed_login_methods, auth_dot_json.resolved_mode())
+        {
+            if !mode_allowed(auth_dot_json.resolved_mode()) {
+                return Ok(None);
+            }
+            if let Some(agent_identity) = auth_dot_json.agent_identity.as_ref() {
+                ensure_agent_identity_workspace_allowed(
+                    forced_chatgpt_workspace_id,
+                    agent_identity,
+                )?;
+            }
+            let auth = CodexAuth::from_auth_dot_json(
+                codex_home,
+                auth_dot_json,
+                AuthCredentialsStoreMode::Ephemeral,
+                chatgpt_base_url,
+                keyring_backend_kind,
+                agent_identity_authapi_base_url,
+                auth_route_config,
+                cached_auth,
+            )
+            .await?;
+            if let CodexAuth::PersonalAccessToken(auth) = &auth {
+                ensure_auth_workspace_allowed(forced_chatgpt_workspace_id, auth.account_id())?;
+            }
+            return Ok(Some(auth));
         }
-        return Ok(Some(auth));
     }
 
-    if auth_mode_is_allowed(allowed_login_methods, AuthMode::AgentIdentity)
+    if allow_other_sources
+        && auth_mode_is_allowed(allowed_login_methods, AuthMode::AgentIdentity)
         && let Some(access_token) = read_codex_access_token_from_env()
     {
         return match classify_codex_access_token(&access_token) {
@@ -2222,6 +2245,19 @@ impl UnauthorizedRecovery {
         Ok(UnauthorizedRecoveryStepResult {
             auth_state_changed: None,
         })
+    }
+}
+
+/// Exclusive advisory lock on `<auth file>.lock`, held across re-read, refresh and
+/// persist so processes sharing one auth file never spend the same refresh token.
+/// Closing the handle releases the lock even if the process dies.
+struct AuthRefreshFileLock {
+    file: std::fs::File,
+}
+
+impl Drop for AuthRefreshFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -3240,6 +3276,11 @@ impl AuthManager {
         &self,
         external_auth: Arc<dyn ExternalAuth>,
     ) -> Result<(), RefreshTokenError> {
+        if super::selected_file::selected().is_some() {
+            return Err(permanent_external_auth_error(
+                "--auth-file cannot use external authentication callbacks",
+            ));
+        }
         let auth = self.resolve_external_auth(external_auth.as_ref()).await?;
         let mut external_auth_slot = self.external_auth.write().map_err(|_| {
             RefreshTokenError::Transient(std::io::Error::other("external auth lock is poisoned"))
@@ -3409,6 +3450,14 @@ impl AuthManager {
         enable_codex_api_key_env: bool,
         allowed_auth_modes: Option<Vec<AuthMode>>,
     ) -> Result<Arc<Self>, AuthManagerInitializationError> {
+        if super::selected_file::selected().is_some() {
+            auth_config.validate().map_err(RefreshTokenError::from)?;
+            // Reject path/permission errors before returning a success-shaped manager.
+            auth_config
+                .load_auth(/*enable_codex_api_key_env*/ false)
+                .await
+                .map_err(RefreshTokenError::from)?;
+        }
         let external_auth = WorkloadIdentityExternalAuth::from_process_config(&auth_config)?;
         let mut manager =
             Self::new_from_auth_config(auth_config, enable_codex_api_key_env, allowed_auth_modes)
@@ -3502,6 +3551,11 @@ impl AuthManager {
             .as_ref()
             .and_then(CodexAuth::get_account_id);
 
+        // Another process sharing the auth file may be refreshing the same grant. Wait for
+        // it, then re-read: a rotated token on disk is adopted below instead of refreshed.
+        let _refresh_file_lock = self
+            .acquire_refresh_file_lock(auth_before_reload.as_ref())
+            .await?;
         match self
             .reload_if_account_id_matches(expected_account_id.as_deref())
             .await?
@@ -3538,7 +3592,132 @@ impl AuthManager {
                 REFRESH_TOKEN_UNKNOWN_MESSAGE.to_string(),
             ))
         })?;
+        let attempted_auth = self.auth_cached();
+        let refresh_file_lock = self
+            .acquire_refresh_file_lock(attempted_auth.as_ref())
+            .await?;
+        // While this process waited, another one may have rotated the grant. Its token is
+        // the only valid one now, so adopt it rather than spending the rotated-out token.
+        if refresh_file_lock.is_some()
+            && let Some(CodexAuth::Chatgpt(chatgpt_auth)) = attempted_auth.as_ref()
+            && let Some(tokens) = chatgpt_auth.current_token_data()
+            && self
+                .adopt_rotated_tokens_from_storage(chatgpt_auth, &tokens)
+                .await
+        {
+            tracing::info!("Skipping token refresh because another process already rotated it.");
+            return Ok(());
+        }
         self.refresh_token_from_authority_impl(reason).await
+    }
+
+    /// Takes the cross-process refresh lock for managed ChatGPT auth backed by a shared
+    /// file store. Keyring, auto, ephemeral and external auth return `None` unchanged.
+    /// Waits at most [`AUTH_REFRESH_FILE_LOCK_TIMEOUT`], then fails transiently.
+    async fn acquire_refresh_file_lock(
+        &self,
+        auth: Option<&CodexAuth>,
+    ) -> Result<Option<AuthRefreshFileLock>, RefreshTokenError> {
+        if self.has_external_auth() {
+            return Ok(None);
+        }
+        let Some(CodexAuth::Chatgpt(chatgpt_auth)) = auth else {
+            return Ok(None);
+        };
+        let Some(opened) = chatgpt_auth.storage().open_refresh_lock() else {
+            return Ok(None);
+        };
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => {
+                // Keep refresh available where the lock cannot be created (e.g. a read-only
+                // home); the in-process guard and reuse recovery still apply.
+                tracing::warn!(
+                    kind = ?error.kind(),
+                    "Auth refresh lock is unavailable; refreshing without cross-process coordination"
+                );
+                return Ok(None);
+            }
+        };
+        let deadline = Instant::now() + AUTH_REFRESH_FILE_LOCK_TIMEOUT;
+        let mut waited = false;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    if waited {
+                        tracing::info!(
+                            "Acquired auth refresh lock after waiting for another process"
+                        );
+                    }
+                    return Ok(Some(AuthRefreshFileLock { file }));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => {
+                    tracing::warn!(
+                        kind = ?error.kind(),
+                        "Auth refresh lock failed; refreshing without cross-process coordination"
+                    );
+                    return Ok(None);
+                }
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!("Timed out waiting for the auth refresh lock");
+                return Err(RefreshTokenError::Transient(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    AUTH_REFRESH_FILE_LOCK_TIMEOUT_MESSAGE,
+                )));
+            }
+            waited = true;
+            tokio::time::sleep(AUTH_REFRESH_FILE_LOCK_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Adopts tokens another process persisted after `rejected` was read, so a lost
+    /// refresh race is not mistaken for a spent login. Returns `true` only if the file now
+    /// holds a different refresh token for the same account and the cache now uses it.
+    async fn adopt_rotated_tokens_from_storage(
+        &self,
+        auth: &ChatgptAuth,
+        rejected: &TokenData,
+    ) -> bool {
+        if self.has_external_auth()
+            || self.auth_credentials_store_mode != AuthCredentialsStoreMode::File
+        {
+            return false;
+        }
+        let stored = match auth.storage().load() {
+            Ok(Some(stored)) if stored.resolved_mode() == AuthMode::Chatgpt => stored.tokens,
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "Failed to re-read auth after refresh race");
+                None
+            }
+        };
+        let Some(stored) = stored else {
+            return false;
+        };
+        let rotated = stored.account_id.is_some()
+            && stored.account_id == rejected.account_id
+            && stored.id_token.chatgpt_user_id == rejected.id_token.chatgpt_user_id
+            && !stored.refresh_token.is_empty()
+            && stored.refresh_token != rejected.refresh_token;
+        if !rotated {
+            return false;
+        }
+        if let Err(error) = self
+            .reload_if_account_id_matches(rejected.account_id.as_deref())
+            .await
+        {
+            tracing::warn!(kind = ?error.kind(), "Failed to reload auth after refresh race");
+            return false;
+        }
+        self.auth_cached()
+            .and_then(|current| current.get_current_token_data())
+            .is_some_and(|current| {
+                current.account_id == rejected.account_id
+                    && !current.refresh_token.is_empty()
+                    && current.refresh_token != rejected.refresh_token
+            })
     }
 
     async fn refresh_token_from_authority_impl(
@@ -3566,12 +3745,26 @@ impl AuthManager {
                             "Token data is not available.",
                         ))
                     })?;
-                    Box::pin(self.refresh_and_persist_chatgpt_token(
+                    let result = Box::pin(self.refresh_and_persist_chatgpt_token(
                         chatgpt_auth,
-                        token_data,
+                        token_data.clone(),
                         reason,
                     ))
-                    .await
+                    .await;
+                    // `refresh_token_reused` also means another process sharing the auth
+                    // file won the race. Only a still-current rejected token is spent.
+                    if let Err(RefreshTokenError::Permanent(error)) = &result
+                        && error.reason == RefreshTokenFailedReason::Exhausted
+                        && self
+                            .adopt_rotated_tokens_from_storage(chatgpt_auth, &token_data)
+                            .await
+                    {
+                        tracing::info!(
+                            "Recovered from refresh token reuse by adopting tokens rotated by another process."
+                        );
+                        return Ok(());
+                    }
+                    result
                 }
                 Some(
                     CodexAuth::ApiKey(_)

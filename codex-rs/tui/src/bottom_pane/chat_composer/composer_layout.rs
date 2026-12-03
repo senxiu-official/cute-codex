@@ -21,6 +21,8 @@ pub(crate) struct FooterLayout {
     cap: u16,
     wanted_hints: u16,
     reserved_hints: u16,
+    /// Explicit status rows (configured prefix rows plus the final status row).
+    status_rows: u16,
 }
 
 pub(crate) struct FooterRows {
@@ -38,7 +40,16 @@ impl FooterLayout {
             cap: workspace_height.map_or(2, |height| (height.saturating_add(2) / 4).clamp(2, 4)),
             wanted_hints,
             reserved_hints: wanted_hints.min(priority_hint_rows),
+            status_rows: 1,
         }
+    }
+
+    /// Reserve one extra footer row for each configured status row above the final one.
+    pub(crate) fn with_status_rows(mut self, rows: u16) -> Self {
+        let rows = rows.max(1);
+        self.cap = self.cap.saturating_add(rows - 1);
+        self.status_rows = rows;
+        self
     }
 
     pub(crate) fn status_bounds(&self, width: u16, available: u16) -> Size {
@@ -51,7 +62,9 @@ impl FooterLayout {
 
     pub(crate) fn allocate(&self, available: u16, wanted_status: u16) -> FooterRows {
         let limit = self.cap.min(available);
-        let reserved_status = wanted_status.min(1).min(self.status_budget(available));
+        let reserved_status = wanted_status
+            .min(self.status_rows)
+            .min(self.status_budget(available));
         let hints = self.wanted_hints.min(limit - reserved_status);
         FooterRows {
             status: wanted_status.min(limit - hints),
@@ -293,6 +306,15 @@ impl ChatComposer {
         let workspace_height = options
             .separate_status_line
             .then_some(options.max_height.unwrap_or(u16::MAX));
+        // Configured status rows above the last one need their own budget so help and
+        // transient hints cannot silently replace the final status row.
+        let explicit_rows = if self.footer.status_line_enabled && !options.unfocused {
+            u16::try_from(self.footer.status_line_prefix.len())
+                .unwrap_or(u16::MAX)
+                .saturating_add(1)
+        } else {
+            1
+        };
         // Find needs its query and result before the status line can use a row.
         let find_active = options
             .footer
@@ -301,10 +323,12 @@ impl ChatComposer {
             workspace_height,
             self.footer_hint_height(width, options),
             /*priority_hint_rows*/ if find_active { 2 } else { 1 },
-        );
+        )
+        .with_status_rows(explicit_rows);
         let wanted_status =
             self.status_surface_height(footer.status_bounds(width, available), options);
-        let basic = (footer.reserved_hints + wanted_status.min(1)).min(2);
+        let basic = (footer.reserved_hints + wanted_status.min(footer.status_rows))
+            .min(footer.status_rows.saturating_add(1));
         let above_input = above_input.min(available.saturating_sub(basic));
         available -= above_input;
         let mut thumbnails = options.image_previews.map_or(0, |previews| {

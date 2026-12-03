@@ -22,6 +22,16 @@ use tokio_util::task::AbortOnDropHandle;
 /// Host capture metadata belonging to one input, including steers within another turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInputMetadata {
+    /// All owner members must pass input preflight before any member is recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) owner_input_batch: bool,
+    /// Successful pre-admission hook result; volatile so recovery cannot skip hooks.
+    #[serde(skip)]
+    pub(crate) owner_batch_hook_contexts: Option<Vec<codex_hooks::HookContext>>,
+    /// Volatile reservation: only the queued owner input keeps it alive. Never restored
+    /// as independently eligible input, nor serialized into a second user message.
+    #[serde(skip)]
+    pub(crate) owner_carries: Option<Arc<Vec<codex_protocol::external_input::Envelope>>>,
     /// Private extension data carried with this queued input through completion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extension_data: BTreeMap<String, serde_json::Value>,
@@ -126,7 +136,7 @@ impl TurnInput {
 /// Turn-local pending input storage owned by the input queue flow.
 #[derive(Default)]
 pub(crate) struct TurnInputQueue {
-    items: Vec<TurnInput>,
+    pub(crate) items: Vec<TurnInput>,
     /// Activity from notifying writes. Passive response items do not wake a wait.
     notified_activity: Option<InputQueueActivity>,
 }

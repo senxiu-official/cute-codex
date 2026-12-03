@@ -78,6 +78,7 @@ pub(in crate::local) async fn search_thread_occurrences(
     let lineage = store
         .resolve_rollout_lineage_for_history_page(params.thread_id)
         .await?;
+    lineage.ensure_presentation_index(store).await?;
     let cursor_segment = cursor
         .as_ref()
         .map(|cursor| {

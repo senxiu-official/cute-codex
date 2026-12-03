@@ -1781,6 +1781,67 @@ async fn paginated_thread_name_set_is_reflected_in_read_list_and_metadata_resume
 }
 
 #[tokio::test]
+async fn thread_read_persists_empty_paginated_agent_before_first_turn() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let start_id = app
+        .send_thread_start_request_with_auto_env(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            history_mode: Some(ThreadHistoryMode::Paginated),
+            ephemeral: Some(false),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadStartResponse { thread, .. } =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(start_id)).await??;
+    let read_id = app
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread.id.clone(),
+            include_turns: true,
+        })
+        .await?;
+    let ack: ThreadReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(read_id)).await??;
+    assert_eq!(ack.thread.id, thread.id);
+    assert_eq!(ack.thread.history_mode, ThreadHistoryMode::Paginated);
+    assert!(ack.thread.turns.is_empty());
+    assert!(
+        ack.thread
+            .path
+            .as_ref()
+            .expect("persistent rollout")
+            .exists()
+    );
+    timeout(DEFAULT_READ_TIMEOUT, app.shutdown_gracefully()).await??;
+
+    // Read without resume or a first turn: the creation ACK must have published
+    // metadata as well as materializing the rollout writer.
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let read_id = app
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread.id.clone(),
+            include_turns: true,
+        })
+        .await?;
+    let restored: ThreadReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(read_id)).await??;
+    assert_eq!(restored.thread.id, thread.id);
+    assert_eq!(restored.thread.history_mode, ThreadHistoryMode::Paginated);
+    assert!(restored.thread.turns.is_empty());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    timeout(DEFAULT_READ_TIMEOUT, app.shutdown_gracefully()).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn thread_read_include_turns_rejects_unmaterialized_loaded_thread() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;

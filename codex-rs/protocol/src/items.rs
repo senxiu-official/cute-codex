@@ -108,6 +108,9 @@ pub struct FunctionCallOutputItem {
     #[ts(optional)]
     pub namespace: Option<String>,
     pub output: FunctionCallOutputBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_view: Option<crate::external_input_view::View>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
@@ -642,6 +645,10 @@ impl UserMessageItem {
             .iter()
             .filter_map(|c| match c {
                 UserInput::LocalImage { path, .. } => Some(path.clone()),
+                UserInput::Image {
+                    image: ImageReference::Saved { saved_image },
+                    ..
+                } => Some(std::path::PathBuf::from(&saved_image.saved_path)),
                 _ => None,
             })
             .collect()
@@ -653,6 +660,10 @@ impl UserMessageItem {
                 .iter()
                 .filter_map(|c| match c {
                     UserInput::LocalImage { detail, .. } => Some(*detail),
+                    UserInput::Image {
+                        image: ImageReference::Saved { .. },
+                        detail,
+                    } => Some(*detail),
                     _ => None,
                 })
                 .collect(),

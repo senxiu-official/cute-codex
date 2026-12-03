@@ -43,6 +43,14 @@ mod compact_remote_history;
 mod compact_remote_v2;
 mod compact_retained_tool_outputs;
 mod compact_token_budget;
+mod external_input;
+mod external_image;
+pub use external_image::external_image_root_available;
+pub use external_input::ExternalInputPassiveCapacity;
+pub use session::maintenance::MaintenanceError;
+mod tool_gate;
+pub use tool_gate::HeldToolCall;
+pub use tool_gate::ToolGateState;
 mod thread_startup_metadata;
 /// Catalog handle installed in each thread's extension data before startup callbacks.
 pub use codex_models_manager::manager::SharedModelsManager;

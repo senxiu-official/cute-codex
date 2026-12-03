@@ -319,6 +319,84 @@ fn step_settings_constraints(requirements: &ConfigRequirements) -> StepSettingsC
     }
 }
 
+#[tokio::test]
+async fn model_variant_cannot_bypass_underlying_review_requirements() {
+    let requirements = ConfigRequirements {
+        auto_review_required_models: Some(Sourced::new(
+            BTreeSet::from(["protected-model".to_string()]),
+            RequirementSource::Unknown,
+        )),
+        ..Default::default()
+    };
+    let selected = Arc::new(configured_settings());
+    let initial = Arc::new(codex_protocol::openai_models::CatalogModel {
+        model: Arc::new(model_info_from_slug(selected.collaboration_mode.model())),
+        origin: codex_models_manager::ModelOrigin::ExplicitConfig,
+    });
+    let mut variant = model_info_from_slug("Protected [285K]");
+    variant.request_model = Some("protected-model".to_string());
+    let manager = StaticModelsManager::new(
+        /*auth_manager*/ None,
+        ModelsResponse {
+            models: vec![variant],
+        },
+        codex_models_manager::ModelOrigin::ExplicitConfig,
+    );
+    let settings = ResolvedStepSettings::new(
+        selected,
+        initial,
+        &codex_features::Features::with_defaults(),
+    );
+    let update = StepSettingsUpdate {
+        model: Some("Protected [285K]".to_string()),
+        ..Default::default()
+    };
+    let constraints = StepSettingsConstraints {
+        guardian_approval_enabled: true,
+        ..step_settings_constraints(&requirements)
+    };
+    let admitted = settings
+        .apply_update(
+            &update,
+            &constraints,
+            &manager,
+            &ModelInfoOverrides::default(),
+            &codex_features::Features::with_defaults(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted.approvals_reviewer(), ApprovalsReviewer::AutoReview);
+    let unsafe_constraints = StepSettingsConstraints {
+        has_full_disk_write_access: true,
+        ..constraints
+    };
+    assert_eq!(
+        admitted.revalidate(&unsafe_constraints).err(),
+        Some(ConstraintError::AutoReviewRequired {
+            model: "Protected [285K]".to_string()
+        })
+    );
+    let explicit_user = StepSettingsUpdate {
+        approvals_reviewer: Some(ApprovalsReviewer::User),
+        ..update
+    };
+    assert_eq!(
+        settings
+            .apply_update(
+                &explicit_user,
+                &unsafe_constraints,
+                &manager,
+                &ModelInfoOverrides::default(),
+                &codex_features::Features::with_defaults(),
+            )
+            .await
+            .err(),
+        Some(ConstraintError::AutoReviewRequired {
+            model: "Protected [285K]".to_string()
+        })
+    );
+}
+
 #[test]
 fn sparse_patch_uses_the_settings_version_being_updated() {
     let requirements = ConfigRequirements::default();
@@ -493,4 +571,62 @@ async fn model_resolution_preserves_startup_overrides_and_instruction_provenance
             },
         );
     }
+}
+
+#[tokio::test]
+async fn model_context_v1_live_switch_keeps_percent_and_precedence_snapshot() {
+    use codex_protocol::openai_models::{ModelContextSettings, ModelContextSettingsValues};
+    let mut catalog = model_info_from_slug("catalog");
+    catalog.context_window = Some(400_000);
+    catalog.max_context_window = Some(500_000);
+    catalog.auto_compact_percent = Some(75);
+    let mut owner = catalog.clone();
+    owner.slug = "owner".into();
+    owner.context_settings = Some(ModelContextSettings {
+        catalog: Some(ModelContextSettingsValues {
+            context_window: Some(400_000),
+            auto_compact_percent: Some(75),
+            ..Default::default()
+        }),
+        owner: Some(ModelContextSettingsValues {
+            context_window: Some(300_000),
+            auto_compact_percent: Some(60),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut preserved = owner.clone();
+    preserved.slug = "preserved".into();
+    preserved.context_settings.as_mut().unwrap().preserved = Some(ModelContextSettingsValues {
+        context_window: Some(350_000),
+        auto_compact_percent: Some(50),
+        ..Default::default()
+    });
+    let manager = StaticModelsManager::new(
+        None,
+        ModelsResponse {
+            models: vec![catalog, owner, preserved],
+        },
+        codex_models_manager::ModelOrigin::ExplicitConfig,
+    );
+    let mut config = test_config().await;
+    config.model_context_settings_v1 = true;
+    config.model_context_window = Some(200_000);
+    config.model_auto_compact_percent = Some(80);
+    let overrides = ModelInfoOverrides::from(config.to_models_manager_config());
+    for (slug, window, compact) in [
+        ("catalog", 200_000, 160_000),
+        ("owner", 300_000, 180_000),
+        ("preserved", 350_000, 175_000),
+    ] {
+        let mut settings = configured_settings();
+        settings.collaboration_mode =
+            settings
+                .collaboration_mode
+                .with_updates(Some(slug.into()), None, None);
+        let resolved = settings.resolve_model_info(&manager, &overrides).await;
+        assert_eq!(resolved.resolved_context_window(), Some(window));
+        assert_eq!(resolved.auto_compact_token_limit(), Some(compact));
+    }
+    assert_eq!(config.legacy_context_window_override(), None);
 }

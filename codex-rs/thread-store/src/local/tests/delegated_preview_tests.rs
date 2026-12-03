@@ -39,6 +39,7 @@ async fn delegated_thread_is_listed_before_user_followup() {
                         output: FunctionCallOutputBody::Text(
                             "<codex_delegation>\n  <source_thread_id>source</source_thread_id>\n  <input>Inspect &lt;main&gt; &amp; report findings.</input>\n</codex_delegation>".to_string(),
                         ),
+                        external_input_view: None,
                     }),
                     started_at_ms: Some(0),
                     completed_at_ms: 0,

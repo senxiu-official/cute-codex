@@ -7123,6 +7123,19 @@
               ],
               "title": "FileIdContentItem",
               "type": "object"
+            },
+            {
+              "description": "Native-only saved generated pixels; hydrated before any provider request.",
+              "properties": {
+                "saved_image": {
+                  "$ref": "#/definitions/SavedImage"
+                }
+              },
+              "required": [
+                "saved_image"
+              ],
+              "title": "SavedImageContentItem",
+              "type": "object"
             }
           ],
           "properties": {
@@ -8255,6 +8268,411 @@
       ],
       "type": "string"
     },
+    "ExternalInputAdmission": {
+      "description": "How a submitted item may start or join a turn.",
+      "oneOf": [
+        {
+          "description": "Pending until a safe input boundary; idle threads start an automatic turn.",
+          "enum": [
+            "queue"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Start a dedicated turn now, or fail with `busy` and queue nothing. The turn consumes this item, passive input, and no other active item. Requires an active delivery.",
+          "enum": [
+            "exclusive_turn"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Exclusive admission of an active cutex-asks service ANSWER through only the current process's owner-Stop gate. Leaves the gate closed and takes no other queued input. Requires externalInputStopAnswer: 1.",
+          "enum": [
+            "stop_answer"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ExternalInputDelivery": {
+      "enum": [
+        "after_turn",
+        "passive",
+        "soon"
+      ],
+      "type": "string"
+    },
+    "ExternalInputDeliveryState": {
+      "enum": [
+        "unknown",
+        "pending",
+        "context_persisted",
+        "conflict",
+        "retryable_error"
+      ],
+      "type": "string"
+    },
+    "ExternalInputEnvelope": {
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/definitions/ExternalInputMessage"
+        },
+        "ownerId": {
+          "type": "string"
+        },
+        "runtimeGeneration": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "semanticSha256": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "view": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalInputView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "message",
+        "ownerId",
+        "runtimeGeneration",
+        "semanticSha256",
+        "threadId",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ExternalInputHoldReason": {
+      "enum": [
+        "canonical_size_policy",
+        "plan_mode",
+        "interrupted",
+        "request_uncertain",
+        "no_output",
+        "context_missing",
+        "attachmentUnavailable"
+      ],
+      "type": "string"
+    },
+    "ExternalInputImage": {
+      "additionalProperties": false,
+      "properties": {
+        "attachmentRef": {
+          "type": "string"
+        },
+        "localPath": {
+          "type": "string"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/ExternalInputImageOrigin"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "attachmentRef",
+        "localPath",
+        "mime",
+        "origin",
+        "sha256",
+        "size"
+      ],
+      "type": "object"
+    },
+    "ExternalInputImageOrigin": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "messageId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "ExternalInputMaintenanceInterruptPhase": {
+      "enum": [
+        "interruptRequested",
+        "alreadyTerminal",
+        "terminalObserved",
+        "abandoned"
+      ],
+      "type": "string"
+    },
+    "ExternalInputMaintenanceTurnStatus": {
+      "enum": [
+        "completed",
+        "failed",
+        "interrupted"
+      ],
+      "type": "string"
+    },
+    "ExternalInputMessage": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery": {
+          "$ref": "#/definitions/ExternalInputDelivery"
+        },
+        "id": {
+          "type": "string"
+        },
+        "images": {
+          "items": {
+            "$ref": "#/definitions/ExternalInputImage"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/definitions/ExternalInputSource"
+        },
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "delivery",
+        "id",
+        "source",
+        "text",
+        "type"
+      ],
+      "type": "object"
+    },
+    "ExternalInputMessageKey": {
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "type": "string"
+        },
+        "semanticSha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "messageId",
+        "semanticSha256"
+      ],
+      "type": "object"
+    },
+    "ExternalInputProcessingState": {
+      "enum": [
+        "none",
+        "pending",
+        "claimed",
+        "output_observed",
+        "held"
+      ],
+      "type": "string"
+    },
+    "ExternalInputProcessingStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "attemptId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalInputHoldReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/ExternalInputProcessingState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "ExternalInputReceipt": {
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "type": "string"
+        },
+        "ordinal": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ownerId": {
+          "type": "string"
+        },
+        "receiptId": {
+          "type": "string"
+        },
+        "responseItemId": {
+          "type": "string"
+        },
+        "schema": {
+          "type": "string"
+        },
+        "semanticSha256": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "messageId",
+        "ordinal",
+        "ownerId",
+        "receiptId",
+        "responseItemId",
+        "schema",
+        "semanticSha256",
+        "threadId",
+        "turnId"
+      ],
+      "type": "object"
+    },
+    "ExternalInputRetryDisposition": {
+      "enum": [
+        "released"
+      ],
+      "type": "string"
+    },
+    "ExternalInputSource": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ExternalInputSourceKind"
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ExternalInputSourceKind": {
+      "enum": [
+        "agent",
+        "service"
+      ],
+      "type": "string"
+    },
+    "ExternalInputStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "deliveryState": {
+          "$ref": "#/definitions/ExternalInputDeliveryState"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "processing": {
+          "$ref": "#/definitions/ExternalInputProcessingStatus"
+        },
+        "receipt": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalInputReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "semanticSha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deliveryState",
+        "messageId",
+        "processing",
+        "semanticSha256"
+      ],
+      "type": "object"
+    },
+    "ExternalInputStatusChangedNotification": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "messageId",
+        "threadId"
+      ],
+      "title": "ExternalInputStatusChangedNotification",
+      "type": "object"
+    },
+    "ExternalInputView": {
+      "additionalProperties": false,
+      "properties": {
+        "data": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "schema"
+      ],
+      "type": "object"
+    },
     "FeedbackRequirements": {
       "properties": {
         "enabled": {
@@ -9146,6 +9564,19 @@
                 "file_id"
               ],
               "title": "FileIdFunctionCallOutputContentItem",
+              "type": "object"
+            },
+            {
+              "description": "Native-only saved generated pixels; hydrated before any provider request.",
+              "properties": {
+                "saved_image": {
+                  "$ref": "#/definitions/SavedImage"
+                }
+              },
+              "required": [
+                "saved_image"
+              ],
+              "title": "SavedImageFunctionCallOutputContentItem",
               "type": "object"
             }
           ],
@@ -13728,6 +14159,26 @@
       ],
       "type": "object"
     },
+    "OwnerInput": {
+      "additionalProperties": false,
+      "description": "One original owner identity in a turn/start prefix.",
+      "properties": {
+        "clientUserMessageId": {
+          "type": "string"
+        },
+        "input": {
+          "items": {
+            "$ref": "#/definitions/UserInput"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "clientUserMessageId",
+        "input"
+      ],
+      "type": "object"
+    },
     "PatchApplyStatus": {
       "enum": [
         "inProgress",
@@ -15296,6 +15747,129 @@
         "pluginNames"
       ],
       "type": "object"
+    },
+    "Presentation": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "default": "",
+          "type": "string"
+        },
+        "format": {
+          "$ref": "#/definitions/PresentationFormat"
+        },
+        "id": {
+          "type": "string"
+        },
+        "references": {
+          "items": {
+            "$ref": "#/definitions/PresentationReference"
+          },
+          "type": "array"
+        },
+        "source": {
+          "$ref": "#/definitions/ExternalInputSource"
+        },
+        "title": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "format",
+        "id",
+        "references",
+        "source"
+      ],
+      "type": "object"
+    },
+    "PresentationAppended": {
+      "additionalProperties": false,
+      "properties": {
+        "originThreadId": {
+          "type": "string"
+        },
+        "ownerId": {
+          "type": "string"
+        },
+        "presentation": {
+          "$ref": "#/definitions/Presentation"
+        },
+        "receiptId": {
+          "type": "string"
+        },
+        "semanticSha256": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "originThreadId",
+        "ownerId",
+        "presentation",
+        "receiptId",
+        "semanticSha256",
+        "version"
+      ],
+      "type": "object"
+    },
+    "PresentationAppendedNotification": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "item": {
+          "$ref": "#/definitions/PresentationAppended"
+        },
+        "position": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "item",
+        "position",
+        "threadId"
+      ],
+      "title": "PresentationAppendedNotification",
+      "type": "object"
+    },
+    "PresentationFormat": {
+      "enum": [
+        "plainText",
+        "markdown"
+      ],
+      "type": "string"
+    },
+    "PresentationReference": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/PresentationReferenceKind"
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "PresentationReferenceKind": {
+      "enum": [
+        "externalInput",
+        "mcpInvocation"
+      ],
+      "type": "string"
     },
     "ProcessExitedNotification": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -17789,6 +18363,43 @@
       },
       "type": "object"
     },
+    "SavedImage": {
+      "properties": {
+        "byteSize": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "savedPath": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "byteSize",
+        "height",
+        "mimeType",
+        "savedPath",
+        "sha256",
+        "width"
+      ],
+      "type": "object"
+    },
     "ScheduledTaskSchedule": {
       "oneOf": [
         {
@@ -18343,6 +18954,66 @@
             "params"
           ],
           "title": "Thread/goal/clearedNotification",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "thread/presentation/appended"
+              ],
+              "title": "Thread/presentation/appendedNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/PresentationAppendedNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Thread/presentation/appendedNotification",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "thread/externalInput/statusChanged"
+              ],
+              "title": "Thread/externalInput/statusChangedNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ExternalInputStatusChangedNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Thread/externalInput/statusChangedNotification",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "thread/toolGate/changed"
+              ],
+              "title": "Thread/toolGate/changedNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ToolGateChangedNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Thread/toolGate/changedNotification",
           "type": "object"
         },
         {
@@ -21753,6 +22424,17 @@
         },
         {
           "properties": {
+            "externalInputView": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ExternalInputView"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "id": {
               "type": "string"
             },
@@ -25068,6 +25750,32 @@
         {
           "properties": {
             "item": {
+              "$ref": "#/definitions/PresentationAppended"
+            },
+            "position": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "presentation"
+              ],
+              "title": "PresentationThreadTimelineEntryType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "item",
+            "position",
+            "type"
+          ],
+          "title": "PresentationThreadTimelineEntry",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item": {
               "$ref": "#/definitions/ThreadItem"
             },
             "position": {
@@ -25219,6 +25927,15 @@
     },
     "ThreadTokenUsage": {
       "properties": {
+        "compactionCount": {
+          "description": "Number of completed auto-compact windows. Absent for runtimes that do not provide an authoritative count.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "last": {
           "$ref": "#/definitions/TokenUsageBreakdown"
         },
@@ -25658,6 +26375,62 @@
         }
       ]
     },
+    "ToolGateChangedNotification": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "description": "Sent whenever the gate or its waiting calls change.",
+      "properties": {
+        "held": {
+          "type": "boolean"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "waiting": {
+          "items": {
+            "$ref": "#/definitions/ToolGateHeldCall"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "held",
+        "threadId",
+        "waiting"
+      ],
+      "title": "ToolGateChangedNotification",
+      "type": "object"
+    },
+    "ToolGateHeldCall": {
+      "additionalProperties": false,
+      "properties": {
+        "callId": {
+          "type": "string"
+        },
+        "sinceMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "threadId": {
+          "description": "The thread the call belongs to: the bound thread or one of its sub-agent threads (they wait on the root's gate).",
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "callId",
+        "sinceMs",
+        "threadId",
+        "tool",
+        "turnId"
+      ],
+      "type": "object"
+    },
     "ToolsV2": {
       "properties": {
         "web_search": {
@@ -26053,6 +26826,23 @@
         "outputSchema": {
           "description": "Optional JSON Schema used to constrain the final assistant message for this turn."
         },
+        "ownerCarries": {
+          "description": "Canonical external items consumed only with this owner input. Never pre-submit these.",
+          "items": {
+            "$ref": "#/definitions/ExternalInputEnvelope"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ownerInputs": {
+          "description": "Ordered owner prefix, excluding the ordinary carrier. Even [] requests ownerInputBatch v1: one idle turn containing every original identity.",
+          "items": {
+            "$ref": "#/definitions/OwnerInput"
+          },
+          "type": "array"
+        },
         "parentTurnId": {
           "description": "ID of the turn that caused this new turn to start.\n\nSet this when starting work on behalf of another turn, such as delegated work in a different thread. Leave unset for work started directly by the user. Ignored when this request adds input to an active turn.",
           "type": [
@@ -26199,6 +26989,16 @@
             "$ref": "#/definitions/UserInput"
           },
           "type": "array"
+        },
+        "ownerCarries": {
+          "description": "Canonical external items consumed only with this owner input. Never pre-submit these.",
+          "items": {
+            "$ref": "#/definitions/ExternalInputEnvelope"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "threadId": {
           "type": "string"

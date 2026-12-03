@@ -1272,6 +1272,63 @@ async fn parent_response_id_survives_classifier_transport_retry() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn execution_hydrates_saved_evidence_and_rejects_missing_or_changed_images() {
+    use codex_protocol::models::ImageDetail;
+    use codex_protocol::models::ImageReference;
+    const URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6V8AAAAASUVORK5CYII=";
+    let home = tempfile::tempdir().unwrap();
+    let saved = codex_protocol::saved_image::externalize(
+        URL,
+        &home.path().join("missing-original.png"),
+        home.path(),
+    )
+    .unwrap()
+    .unwrap();
+    let mut evidence = responses::user_message_item("image");
+    if let ResponseItem::Message { content, .. } = &mut evidence {
+        *content = vec![ContentItem::InputImage {
+            image: saved.clone(),
+            detail: Some(ImageDetail::Original),
+        }];
+    }
+    let sampler = LunaSampler::new(sampler_config("http://127.0.0.1:1/v1".into()));
+    let request = sample_request("saved-image-test");
+    let execution = sampler
+        .execution(&request, vec![evidence.clone()], None)
+        .unwrap();
+    let ResponseItem::Message { content, .. } = &execution.request.input[0] else {
+        panic!("message expected")
+    };
+    assert_eq!(
+        content,
+        &vec![ContentItem::InputImage {
+            image: ImageReference::Inline {
+                image_url: URL.into()
+            },
+            detail: Some(ImageDetail::Original),
+        }]
+    );
+    assert!(
+        !serde_json::to_string(&execution.request)
+            .unwrap()
+            .contains("saved_image")
+    );
+    let ImageReference::Saved { saved_image } = saved else {
+        panic!("saved reference expected")
+    };
+    std::fs::write(&saved_image.saved_path, b"changed synthetic image").unwrap();
+    assert!(matches!(
+        sampler.execution(&request, vec![evidence.clone()], None),
+        Err(LunaSamplerError::SavedImage(_))
+    ));
+    std::fs::remove_file(&saved_image.saved_path).unwrap();
+    assert!(matches!(
+        sampler.execution(&request, vec![evidence], None),
+        Err(LunaSamplerError::SavedImage(_))
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sampler_records_401_recovery_separately_from_transport_retries() -> Result<()> {
     skip_if_no_network!(Ok(()));

@@ -198,6 +198,9 @@ impl LocalSettings {
         self.audio = audio
             .try_into()
             .map_err(|error: toml::de::Error| format!("Invalid machine audio settings: {error}"));
+        if let Err(error) = crate::app::status_preferences::reload(&mut self.tui) {
+            tracing::warn!(%error, "Failed to load shared status line preferences");
+        }
     }
 }
 

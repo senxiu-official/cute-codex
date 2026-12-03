@@ -1003,8 +1003,16 @@ impl ContentItem {
 #[serde(untagged)]
 #[ts(untagged)]
 pub enum ImageReference {
-    Inline { image_url: String },
-    File { file_id: String },
+    Inline {
+        image_url: String,
+    },
+    File {
+        file_id: String,
+    },
+    /// Native-only saved generated pixels; hydrated before any provider request.
+    Saved {
+        saved_image: crate::saved_image::SavedImage,
+    },
 }
 
 /// Inline audio data or an uploaded file loaded by the Responses API.

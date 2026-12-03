@@ -14,7 +14,6 @@ use codex_guardian_context::ComposedContext;
 use codex_guardian_context::HistoryTruncation;
 use codex_guardian_context::PreparedElasticContext;
 use codex_guardian_context::RequestBudget;
-use codex_guardian_context::effective_input_token_limit;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::error::CodexErr;
@@ -123,7 +122,9 @@ pub(crate) async fn check_pending(session: &Session, turn: &TurnContext) -> Code
     let base = session.get_prompt_base_instructions().await;
     let minimum_prefix =
         codex_protocol::protocol::TruncationPolicy::Bytes(base.text.len()).token_budget();
-    let maximum = effective_input_token_limit(turn.model_info(), turn.config.model_context_window)
+    let maximum = turn
+        .config
+        .guardian_input_token_limit(turn.model_info())
         .saturating_sub(super::request_budget::INPUT_TOKEN_MARGIN);
     let context = pending.context.clone();
     let history = session
@@ -265,7 +266,10 @@ pub(crate) async fn finalize(
         content.clear();
     }
     let budget = RequestBudget {
-        max_input_tokens: effective_input_token_limit(model, step.turn.config.model_context_window)
+        max_input_tokens: step
+            .turn
+            .config
+            .guardian_input_token_limit(model)
             .saturating_sub(super::request_budget::INPUT_TOKEN_MARGIN),
         existing_context_tokens: existing.saturating_add(
             usize::try_from(estimate_item_token_count(&framing)).unwrap_or(usize::MAX),

@@ -1,5 +1,6 @@
 ---
 source: app-server/tests/suite/v2/thread_sample.rs
+assertion_line: 365
 expression: "context_snapshot::format_request_history_snapshot(\"A parent uses high effort with custom instructions, client tools, permission tools, and priority service. A medium-effort sample, prediction fork, and subsequent parent turn preserve the same request context and high request-effort baseline.\",\n&requests, &ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: A parent uses high effort with custom instructions, client tools, permission tools, and priority service. A medium-effort sample, prediction fork, and subsequent parent turn preserve the same request context and high request-effort baseline.
@@ -16,8 +17,8 @@ Settings:
   stream: true
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=ba5ddd25650ac9fa):
-        - namespace/functions; hash=5fbfd3cadf9e76ac
+00:additional_tools/developer (3; hash=d5e239176304172a):
+        - namespace/functions; hash=7a14572bef41d986
           - function/exec_command
           - function/write_stdin
           - function/request_user_input
@@ -25,7 +26,6 @@ Settings:
           - function/view_image
           - function/get_goal
           - function/create_goal
-          - function/update_goal
           - function/parent_tool
         - namespace/multi_agent_v1: Tools for spawning and managing sub-agents.; hash=c826e5b07fd2820f
           - function/close_agent
@@ -77,8 +77,8 @@ Settings:
 ## Window 2 (after request 2: input repeated)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (3; hash=ba5ddd25650ac9fa):
-        - namespace/functions; hash=5fbfd3cadf9e76ac
+00:additional_tools/developer (3; hash=d5e239176304172a):
+        - namespace/functions; hash=7a14572bef41d986
           - function/exec_command
           - function/write_stdin
           - function/request_user_input
@@ -86,7 +86,6 @@ Settings: same as window 1
           - function/view_image
           - function/get_goal
           - function/create_goal
-          - function/update_goal
           - function/parent_tool
         - namespace/multi_agent_v1: Tools for spawning and managing sub-agents.; hash=c826e5b07fd2820f
           - function/close_agent
@@ -137,8 +136,8 @@ Settings: same as window 1
 ## Window 3 (after request 3: input repeated)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=ba5ddd25650ac9fa):
-        - namespace/functions; hash=5fbfd3cadf9e76ac
+00:additional_tools/developer (3; hash=d5e239176304172a):
+        - namespace/functions; hash=7a14572bef41d986
           - function/exec_command
           - function/write_stdin
           - function/request_user_input
@@ -146,7 +145,6 @@ Settings: same as window 1
           - function/view_image
           - function/get_goal
           - function/create_goal
-          - function/update_goal
           - function/parent_tool
         - namespace/multi_agent_v1: Tools for spawning and managing sub-agents.; hash=c826e5b07fd2820f
           - function/close_agent

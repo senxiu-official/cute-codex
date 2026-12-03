@@ -134,6 +134,39 @@ fn external_agent_config_detect_response_defaults_connectors_for_older_servers()
 }
 
 #[test]
+fn token_usage_compaction_count_is_optional_on_the_wire() {
+    let breakdown = TokenUsageBreakdown {
+        total_tokens: 10,
+        input_tokens: 4,
+        cached_input_tokens: 1,
+        cache_write_input_tokens: 0,
+        output_tokens: 5,
+        reasoning_output_tokens: 0,
+    };
+    let usage = ThreadTokenUsage {
+        total: breakdown.clone(),
+        last: breakdown,
+        model_context_window: Some(128_000),
+        compaction_count: Some(2),
+    };
+
+    let value = serde_json::to_value(&usage).expect("serialize token usage");
+    assert_eq!(value.get("compactionCount"), Some(&json!(2)));
+
+    let mut legacy = value.clone();
+    legacy
+        .as_object_mut()
+        .expect("token usage should be an object")
+        .remove("compactionCount");
+    assert_eq!(
+        serde_json::from_value::<ThreadTokenUsage>(legacy)
+            .expect("older token usage should deserialize")
+            .compaction_count,
+        None
+    );
+}
+
+#[test]
 fn thread_background_terminals_list_response_round_trips_foreign_paths() {
     for (uri, expected_cwd) in [
         ("file:///home/alice/repo", "/home/alice/repo"),
@@ -5329,6 +5362,8 @@ fn turn_start_params_preserve_explicit_null_service_tier() {
     );
 
     let without_override = TurnStartParams {
+        owner_inputs: None,
+        owner_carries: None,
         disabled_plugin_ids: None,
         thread_id: "thread_123".to_string(),
         client_user_message_id: None,
@@ -5805,4 +5840,136 @@ fn an_undated_live_voice_item_preserves_its_wire_shape() {
     });
     let item: ThreadRealtimeItem = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(item).unwrap(), wire);
+}
+
+#[test]
+fn owner_carries_initialize_is_a_top_level_numeric_capability() {
+    let mut response: crate::InitializeResponse = serde_json::from_value(serde_json::json!({
+        "userAgent": "test", "codexHome": std::env::current_dir().unwrap(),
+        "platformFamily": "test", "platformOs": "test"
+    }))
+    .unwrap();
+    let disabled = serde_json::to_value(&response).unwrap();
+    assert!(disabled.get("ownerInputCarries").is_none());
+    response.owner_input_carries = Some(1);
+    let enabled = serde_json::to_value(&response).unwrap();
+    assert_eq!(enabled["ownerInputCarries"], serde_json::json!(1));
+    assert!(enabled.get("capabilities").is_none());
+}
+
+// C5: run this matrix on Windows and Unix. These are wire-level contracts, not
+// evidence that either host has mounted or can access the foreign paths.
+fn c5_server_paths_round_trip(cwd: &str, extra: &str, field: &str) {
+    let local = absolute_path_string("c5-local");
+    let mut response = json!({
+        "thread": {
+            "id": "c5-thread", "sessionId": "c5-thread", "preview": "", "ephemeral": false,
+            "modelProvider": "openai", "createdAt": 1, "updatedAt": 1,
+            "status": {"type": "idle"}, "path": null, "cwd": local,
+            "cliVersion": "test", "source": "exec", "turns": []
+        },
+        "model": "gpt-5", "modelProvider": "openai", "cwd": local,
+        "runtimeWorkspaceRoots": [local], "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandbox": {"type": "workspaceWrite", "writableRoots": [local]},
+        "reasoningEffort": null
+    });
+    match field {
+        "cwd" => {
+            response["cwd"] = json!(cwd);
+            response["thread"]["cwd"] = json!(cwd);
+        }
+        "roots" => response["runtimeWorkspaceRoots"] = json!([cwd, extra]),
+        "writable" => response["sandbox"]["writableRoots"] = json!([cwd, extra]),
+        _ => unreachable!(),
+    }
+    macro_rules! round_trip {
+        ($ty:ty) => {{
+            let decoded: $ty = serde_json::from_value(response.clone()).unwrap_or_else(|error| {
+                panic!(
+                    "{} must retain server {field} ({cwd}): {error}",
+                    stringify!($ty)
+                )
+            });
+            let encoded = serde_json::to_value(decoded).unwrap();
+            for key in ["cwd", "runtimeWorkspaceRoots"] {
+                assert_eq!(encoded[key], response[key], "{} {key}", stringify!($ty));
+            }
+            assert_eq!(encoded["thread"]["cwd"], response["thread"]["cwd"]);
+            assert_eq!(
+                encoded["sandbox"]["writableRoots"],
+                response["sandbox"]["writableRoots"]
+            );
+        }};
+    }
+    round_trip!(ThreadStartResponse);
+    round_trip!(ThreadResumeResponse);
+    round_trip!(ThreadForkResponse);
+    if field == "roots" {
+        let params = json!({"threadId": "c5-thread", "runtimeWorkspaceRoots": [cwd, extra]});
+        let start: ThreadStartParams = serde_json::from_value(params.clone()).expect("start roots");
+        let resume: ThreadResumeParams =
+            serde_json::from_value(params.clone()).expect("resume roots");
+        let fork: ThreadForkParams = serde_json::from_value(params).expect("fork roots");
+        for value in [json!(start), json!(resume), json!(fork)] {
+            assert_eq!(value["runtimeWorkspaceRoots"], json!([cwd, extra]));
+        }
+    }
+}
+
+#[test]
+fn c5_posix_cwd_round_trip() {
+    c5_server_paths_round_trip(r"/srv/c5/工作 repo", r"/srv/c5/extra", "cwd");
+}
+
+#[test]
+fn c5_posix_roots_round_trip() {
+    c5_server_paths_round_trip(r"/srv/c5/工作 repo", r"/srv/c5/extra", "roots");
+}
+
+#[test]
+fn c5_posix_writable_round_trip() {
+    c5_server_paths_round_trip(r"/srv/c5/工作 repo", r"/srv/c5/extra", "writable");
+}
+
+#[test]
+fn c5_windows_cwd_round_trip() {
+    c5_server_paths_round_trip(r"D:\C5\工作 repo", r"D:\C5\Extra", "cwd");
+}
+
+#[test]
+fn c5_windows_roots_round_trip() {
+    c5_server_paths_round_trip(r"D:\C5\工作 repo", r"D:\C5\Extra", "roots");
+}
+
+#[test]
+fn c5_windows_writable_round_trip() {
+    c5_server_paths_round_trip(r"D:\C5\工作 repo", r"D:\C5\Extra", "writable");
+}
+
+#[test]
+fn c5_unc_cwd_round_trip() {
+    c5_server_paths_round_trip(
+        r"\\c5.invalid\share\工作 repo",
+        r"\\c5.invalid\share\Extra",
+        "cwd",
+    );
+}
+
+#[test]
+fn c5_unc_roots_round_trip() {
+    c5_server_paths_round_trip(
+        r"\\c5.invalid\share\工作 repo",
+        r"\\c5.invalid\share\Extra",
+        "roots",
+    );
+}
+
+#[test]
+fn c5_unc_writable_round_trip() {
+    c5_server_paths_round_trip(
+        r"\\c5.invalid\share\工作 repo",
+        r"\\c5.invalid\share\Extra",
+        "writable",
+    );
 }

@@ -647,7 +647,16 @@ fn recent_images(
         )));
     }
     images.reverse();
-    Ok(images)
+    images
+        .into_iter()
+        .map(|image| {
+            codex_protocol::saved_image::hydrate(&image).map_err(|error| {
+                FunctionCallError::RespondToModel(format!(
+                    "cannot load saved image for editing: {error}"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// Extracts image references from a tool output in newest-first order.
@@ -822,3 +831,43 @@ impl ToolOutput for GeneratedImageOutput {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn recent_saved_images_are_hydrated_for_follow_up_edits() {
+    use base64::Engine as _;
+    let directory = std::env::temp_dir().join(format!("r55-edit-image-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("synthetic.png");
+    let encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cZucAAAAASUVORK5CYII=";
+    std::fs::write(
+        &path,
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap(),
+    )
+    .unwrap();
+    let url = format!("data:image/png;base64,{encoded}");
+    let saved = codex_protocol::saved_image::externalize(&url, &path, &directory)
+        .unwrap()
+        .unwrap();
+    let item = ResponseItem::CustomToolCallOutput {
+        id: None,
+        call_id: "generated-via-code".into(),
+        name: None,
+        output: FunctionCallOutputPayload::from_content_items(vec![
+            FunctionCallOutputContentItem::InputImage {
+                image: saved,
+                detail: Some(DEFAULT_IMAGE_DETAIL),
+            },
+        ]),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    assert_eq!(
+        recent_images(&[item.clone()], 1).unwrap(),
+        vec![ImageReference::Inline { image_url: url }]
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert!(recent_images(&[item], 1).is_err());
+    std::fs::remove_dir(&directory).unwrap();
+}

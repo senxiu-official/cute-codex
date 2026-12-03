@@ -707,3 +707,62 @@ fn valid_inner_stage_modes_do_not_panic() {
         /*apply_seccomp_then_exec*/ true, /*use_legacy_landlock*/ false,
     );
 }
+
+#[test]
+fn launcher_pidfd_startup_fails_closed_when_syscall_is_blocked() {
+    const CHILD_ERRNO: &str = "CODEX_TEST_LAUNCHER_PIDFD_ERRNO";
+    if let Ok(errno) = std::env::var(CHILD_ERRNO) {
+        let errno: u32 = errno.parse().unwrap();
+        let mut filter = [
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_pidfd_open as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x00050000 | errno,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: 0x7fff0000,
+            },
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0
+        );
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_SECCOMP, 2, &program) }, 0);
+        drop(super::require_launcher_pidfd());
+        panic!("blocked pidfd_open must refuse startup");
+    }
+    for (errno, cause) in [
+        (libc::ENOSYS, "Linux 5.3 or newer"),
+        (libc::EPERM, "blocked by host policy"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "linux_run_main::tests::launcher_pidfd_startup_fails_closed_when_syscall_is_blocked", "--nocapture"])
+            .env(CHILD_ERRNO, errno.to_string())
+            .output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(cause), "{stderr}");
+        assert!(stderr.contains("No command was started"), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+}

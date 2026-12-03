@@ -1331,6 +1331,7 @@ mod thread_processor_behavior_tests {
                 pending_thread_unloads: Default::default(),
                 thread_watch_manager,
                 codex_home: test.config.codex_home.to_path_buf(),
+                thread_unload_enabled: test.config.thread_unload_enabled,
                 skills_watcher: skills_watcher.clone(),
                 turn_cost_worker: None,
             },

@@ -1,6 +1,6 @@
 ---
 source: tui/src/chatwidget/tests/status_surface_previews.rs
-expression: status_line_popup_snapshot(&mut chat)
+expression: value
 ---
   Configure Status Line
   Select which items to display in the status line.
@@ -14,7 +14,7 @@ expression: status_line_popup_snapshot(&mut chat)
   [x] thread-title         Current thread title, or thread identifier when unnamed
   [x] profile              Config profile selected with --profile (omitted when unset)
   [x] provider             Model provider for the active thread
-  [ ] model                Current model name
+  [ ] C+ Notification      Cutex notification priority (Alt+N to cycle)
 ↓
   my-project · feat/awesome-feature · thread title · profile: <name> · provider: <id>
   space toggle · ←/→ reorder · enter save · esc cancel

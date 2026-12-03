@@ -921,6 +921,19 @@ impl ToolRegistry {
             Err(PreToolUseError::Cancelled(err)) => return Err(err),
         }
 
+        // cutex fork: a paused agent's call waits here, before it starts
+        // (tool_gate.rs). Interrupt cancels the wait; the tool does not run.
+        invocation
+            .session
+            .tool_gate
+            .wait(
+                &invocation.call_id,
+                &tool_name.to_string(),
+                &invocation.turn.sub_id,
+            )
+            .or_cancel_tool(&cancellation_token)
+            .await?;
+
         if let Some(assessment) = &invocation.step_context.serving_assessment {
             let mut assessment = assessment.as_ref().clone();
             match crate::guardian::tool_permission_context(&invocation) {

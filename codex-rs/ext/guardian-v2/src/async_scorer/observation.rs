@@ -240,15 +240,13 @@ impl GuardianV2Extension {
         }
         // Keep live mandatory review gates without replacing the captured instructions.
         let mut permitted = policy.clone();
-        thread
-            .config()
-            .await
-            .config_layer_stack
-            .requirements()
-            .constrain_guardian_policy(
-                &mut permitted,
-                parent_model.as_ref().map(|model| model.slug.as_str()),
-            );
+        let live_config = thread.config().await;
+        let live_requirements = live_config.config_layer_stack.requirements();
+        if let Some(model) = parent_model.as_ref() {
+            live_requirements.constrain_guardian_policy_for_model_info(&mut permitted, model);
+        } else {
+            live_requirements.constrain_guardian_policy(&mut permitted, None);
+        }
         if !scores_tool(&permitted, input.tool_name, input.payload, scope) {
             score_progress.invalidate(tool_call_index);
             score_progress.clear_score();

@@ -18,13 +18,14 @@ use codex_login::AuthManager;
 use codex_login::AuthOwner;
 use codex_login::CodexAuth;
 use codex_login::default_client::ClientRedirectPolicy;
-use codex_login::default_client::create_client_for_route;
+use codex_login::default_client::create_client_for_route_with_redirect_tracking;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::Result;
 use codex_runtime_agent_instance::RuntimeAuth;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Select auth for inference and discovery, letting rotating credentials finish saving
 /// if the requesting operation is cancelled.
@@ -112,6 +113,15 @@ pub struct ResolvedProviderRequest {
 
 impl ResolvedProviderRequest {
     pub fn http_transport(&self, endpoint: &str) -> Result<ReqwestTransport> {
+        self.http_transport_with_redirect_tracking(endpoint)
+            .map(|(transport, _)| transport)
+    }
+
+    /// Preserve redirect evidence so claimed external input retries only pre-HTTP failures.
+    pub fn http_transport_with_redirect_tracking(
+        &self,
+        endpoint: &str,
+    ) -> Result<(ReqwestTransport, Arc<AtomicBool>)> {
         let redirect_policy = if self
             .api_provider
             .headers
@@ -122,14 +132,19 @@ impl ResolvedProviderRequest {
             self.redirect_policy
         };
         let request_url = self.api_provider.url_for_path(endpoint);
-        let client = create_client_for_route(
+        let redirect_observed = Arc::new(AtomicBool::new(false));
+        let client = create_client_for_route_with_redirect_tracking(
             &self.http_client_factory,
             &request_url,
             ClientRouteClass::Api,
             redirect_policy,
+            Arc::clone(&redirect_observed),
         )
         .map_err(std::io::Error::from)?;
-        Ok(ReqwestTransport::from_http_client(client))
+        Ok((
+            ReqwestTransport::from_http_client(client),
+            redirect_observed,
+        ))
     }
 }
 

@@ -38,7 +38,6 @@ use crate::session::SamplingInterrupt;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn::McpStartupRequirements;
-use crate::session::turn::run_hooks_and_record_inputs;
 use crate::session::turn_context::NewTurnContextOptions;
 use crate::session::turn_context::TurnContext;
 use crate::state::ActiveTurn;
@@ -319,6 +318,21 @@ impl Session {
         input: Vec<TurnInput>,
         task: T,
     ) -> TurnInputSubmission {
+        self.start_task_with_reservation(turn_context, input, task, None)
+            .await
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "register the turn and its pending input atomically with the suspension fence"
+    )]
+    pub(crate) async fn start_task_with_reservation<T: SessionTask>(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        input: Vec<TurnInput>,
+        task: T,
+        expected_reservation: Option<&Arc<Mutex<TurnState>>>,
+    ) -> TurnInputSubmission {
         // Replace the cache; in-flight acquisitions retain their previous Arc.
         self.services
             .thread_extension_data
@@ -359,7 +373,33 @@ impl Session {
         let done = Arc::new(Notify::new());
 
         let turn_state = {
+            let external = self.external_input.lock().await;
+            if external
+                .as_ref()
+                .is_some_and(|r| r.poisoned || r.maintenance.blocks_admission())
+            {
+                let mut active = self.active_turn.lock().await;
+                if expected_reservation.is_some_and(|expected| {
+                    active.as_ref().is_some_and(|turn| {
+                        turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, expected)
+                    })
+                }) {
+                    *active = None;
+                }
+                return TurnInputSubmission::NotSubmitted {
+                    reason: NotSubmittedReason::Interrupted,
+                };
+            }
             let mut active = self.active_turn.lock().await;
+            if let Some(expected) = expected_reservation
+                && active
+                    .as_ref()
+                    .is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, expected))
+            {
+                return TurnInputSubmission::NotSubmitted {
+                    reason: NotSubmittedReason::Interrupted,
+                };
+            }
             if self.turn_starts_closed() {
                 return TurnInputSubmission::NotSubmitted {
                     reason: NotSubmittedReason::ServerDraining,
@@ -379,6 +419,21 @@ impl Session {
         )
         .await;
 
+        let mut external = self.external_input.lock().await;
+        if external
+            .as_ref()
+            .is_some_and(|r| r.poisoned || r.maintenance.blocks_admission())
+        {
+            let mut active = self.active_turn.lock().await;
+            if active.as_ref().is_some_and(|turn| {
+                turn.task.is_none() && Arc::ptr_eq(&turn.turn_state, &turn_state)
+            }) {
+                *active = None;
+            }
+            return TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Interrupted,
+            };
+        }
         let mut active = self.active_turn.lock().await;
         // Shutdown closes registration before taking this same lock to abort active work.
         if self.turn_starts_closed() {
@@ -418,6 +473,12 @@ impl Session {
         .await;
         self.bind_realtime_handoffs_to_turn(&input, &turn_context.sub_id)
             .await;
+        if let Some(runtime) = external.as_mut() {
+            runtime
+                .maintenance
+                .initial_inputs
+                .insert(turn_context.sub_id.clone(), input.clone());
+        }
         let host_admission = self.host_turn_admission();
         let (agent_execution_guard, task_input, pending_initial_input) = match &host_admission {
             Some(_) => (None, Vec::new(), Some(input)),
@@ -724,10 +785,13 @@ impl Session {
             }
         }
 
-        if let Some(active_turn) = active_turn_to_clear {
+        if let Some(mut active_turn) = active_turn_to_clear {
             // Let interrupted tasks observe cancellation before dropping pending approvals, or an
             // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
             self.input_queue.clear_pending(&active_turn).await;
+            if let Some(guard) = active_turn.maintenance_finalization.take() {
+                guard.complete();
+            }
         }
         if reason == TurnAbortReason::Interrupted && aborted_turn {
             self.maybe_start_turn_for_pending_work().await;
@@ -740,7 +804,63 @@ impl Session {
         reason: TurnAbortReason,
         error: Option<ErrorEvent>,
     ) -> bool {
-        let active_turn = self.take_named_active_turn(turn_id, &reason).await;
+        self.abort_turn_if_active_with_input_gate(turn_id, reason, error, false)
+            .await
+    }
+
+    pub(crate) async fn interrupt_turn_closing_external_input(
+        self: &Arc<Self>,
+        turn_id: &str,
+    ) -> bool {
+        self.abort_turn_if_active_with_input_gate(turn_id, TurnAbortReason::Interrupted, None, true)
+            .await
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "scoped interruption must close the durable gate before releasing active-turn admission"
+    )]
+    async fn abort_turn_if_active_with_input_gate(
+        self: &Arc<Self>,
+        turn_id: &str,
+        reason: TurnAbortReason,
+        error: Option<ErrorEvent>,
+        close_external_input: bool,
+    ) -> bool {
+        // Match exclusive-input admission's lock order. A stale scoped abort
+        // cannot close a newer turn's gate or confer owner-Stop provenance.
+        let mut external_input = if close_external_input {
+            Some(self.external_input.lock().await)
+        } else {
+            None
+        };
+        let active_turn = {
+            let mut active = self.active_turn.lock().await;
+            if active
+                .as_ref()
+                .and_then(|active_turn| active_turn.task.as_ref())
+                .is_some_and(|task| task.turn_context.sub_id == turn_id)
+            {
+                if reason == TurnAbortReason::Interrupted
+                    && let Some(state) = external_input.as_deref_mut()
+                    && let Err(error) = self
+                        .set_external_input_gate_locked(state, true, false)
+                        .await
+                {
+                    warn!(%error, "scoped interruption gate could not be persisted; dispatch remains blocked");
+                }
+                if matches!(
+                    reason,
+                    TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited
+                ) {
+                    self.mark_interrupted();
+                }
+                self.take_active_turn_for_cleanup(&mut active)
+            } else {
+                None
+            }
+        };
+        drop(external_input);
         let Some(active_turn) = active_turn else {
             return false;
         };
@@ -749,23 +869,26 @@ impl Session {
         true
     }
 
-    async fn take_named_active_turn(
-        &self,
-        turn_id: &str,
-        reason: &TurnAbortReason,
-    ) -> Option<ActiveTurn> {
-        let mut active = self.active_turn.lock().await;
-        let turn = &active.as_ref()?.task.as_ref()?.turn_context;
-        if turn.sub_id != turn_id {
-            return None;
-        }
-        if matches!(
-            reason,
-            TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited
-        ) {
-            self.mark_interrupted();
-        }
-        active.take()
+    /// Maintenance owns only this task cancellation, never the owner's halt bit.
+    pub(crate) async fn abort_turn_for_maintenance(self: &Arc<Self>, turn_id: &str) -> bool {
+        let active_turn = {
+            let mut active = self.active_turn.lock().await;
+            if active
+                .as_ref()
+                .and_then(|turn| turn.task.as_ref())
+                .is_some_and(|task| task.turn_context.sub_id == turn_id)
+            {
+                self.take_active_turn_for_cleanup(&mut active)
+            } else {
+                None
+            }
+        };
+        let Some(active_turn) = active_turn else {
+            return false;
+        };
+        self.finish_turn_abort(active_turn, TurnAbortReason::Interrupted, None)
+            .await;
+        true
     }
 
     pub(crate) async fn finish_turn_abort(
@@ -782,6 +905,9 @@ impl Session {
         // Let interrupted tasks observe cancellation before dropping pending approvals, or an
         // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
         self.input_queue.clear_pending(&active_turn).await;
+        if let Some(guard) = active_turn.maintenance_finalization.take() {
+            guard.complete();
+        }
 
         if reason == TurnAbortReason::Interrupted {
             self.maybe_start_turn_for_pending_work().await;
@@ -813,6 +939,8 @@ impl Session {
         let can_continue = regular_output.is_some()
             && turn_context.terminal_error.lock().await.is_none()
             && !self.work_budget().is_exhausted();
+        let input_fence = self.maintenance_input.lock().await;
+        let maintenance_blocked = self.maintenance_blocked().await;
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
         let (turn_state, unadmitted_task, mut pending_input, outcome_handoff, sampling_interrupted) = {
@@ -825,7 +953,7 @@ impl Session {
                 .sampling_interrupt
                 .as_ref()
                 .is_some_and(SamplingInterrupt::is_requested);
-            if can_continue && !sampling_interrupted {
+            if can_continue && !sampling_interrupted && !maintenance_blocked {
                 let state = active_turn.turn_state.lock().await;
                 if state.accepts_mailbox_delivery_for_current_turn()
                     && !state.pending_input.is_empty()
@@ -848,6 +976,10 @@ impl Session {
         turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
+        if let Err(err) = self.hold_abandoned_external_input_claims().await {
+            warn!(%err, "external input claim recovery required after task completion");
+        }
+        self.release_exclusive_external_input(&turn_state).await;
         let last_agent_message = regular_output.and_then(|output| output.last_agent_message);
         pending_input.extend(
             self.input_queue
@@ -869,14 +1001,19 @@ impl Session {
             )
         };
         let model_info = turn_context.capture_current_model_info();
-        let record_result = run_hooks_and_record_inputs(
-            self,
-            &turn_context,
-            &model_info,
-            &pending_input,
-            PersistContext::Standard,
-        )
-        .await;
+        let record_result = if maintenance_blocked {
+            Ok(true)
+        } else {
+            crate::session::turn::record_inputs_under_maintenance_fence(
+                self,
+                &turn_context,
+                &model_info,
+                &pending_input,
+                PersistContext::Standard,
+            )
+            .await
+        };
+        drop(input_fence);
         self.reject_realtime_handoffs_for_turn(&turn_context.sub_id)
             .await;
         if let Some(task) = unadmitted_task {
@@ -1125,6 +1262,7 @@ impl Session {
         }
         if cleared_active_turn {
             self.maybe_start_turn_for_pending_work().await;
+            self.dispatch_external_input().await;
         }
         None
     }
@@ -1139,6 +1277,19 @@ impl Session {
             self.send_event(turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
                 .await;
         }
+    }
+
+    /// Called under active_turn, before removing the last visible task owner.
+    pub(crate) fn take_active_turn_for_cleanup(
+        &self,
+        active: &mut Option<ActiveTurn>,
+    ) -> Option<ActiveTurn> {
+        if let Some(turn) = active.as_mut() {
+            if turn.task.is_some() && turn.maintenance_finalization.is_none() {
+                turn.maintenance_finalization = Some(self.maintenance_execution.finalizing());
+            }
+        }
+        active.take()
     }
 
     fn take_active_turn(
@@ -1158,7 +1309,7 @@ impl Session {
             // until its terminal event is persisted.
             self.mark_interrupted();
         }
-        active.take()
+        self.take_active_turn_for_cleanup(&mut active)
     }
 
     pub(crate) async fn close_unified_exec_processes(&self) {
@@ -1204,6 +1355,10 @@ impl Session {
         }
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "join the aborted worker while excluding new text commits before terminal repair"
+    )]
     async fn handle_task_abort(
         self: &Arc<Self>,
         task: RunningTask,
@@ -1212,12 +1367,7 @@ impl Session {
         error: Option<ErrorEvent>,
     ) {
         let sub_id = task.turn_context.sub_id.clone();
-        if task.cancellation_token.is_cancelled() {
-            self.emit_turn_abort_lifecycle(reason, task.turn_context.extension_data.as_ref())
-                .await;
-            return;
-        }
-
+        self.release_exclusive_external_input(turn_state).await;
         trace!(task_kind = ?task.kind, sub_id, "aborting running task");
         task.cancellation_token.cancel();
         if reason == TurnAbortReason::Interrupted
@@ -1242,8 +1392,13 @@ impl Session {
         let joined = match tokio::time::timeout(grace, &mut handle).await {
             Ok(joined) => joined,
             Err(_) => {
+                // Finish any in-progress terminal persistence before forced teardown,
+                // then exclude new terminal commits until the worker has stopped.
+                let commit = task.turn_context.text_terminal_commit.lock().await;
                 handle.abort();
-                handle.await
+                let joined = handle.await;
+                drop(commit);
+                joined
             }
         };
         // A task may finish normally between the deadline and the abort.
@@ -1268,6 +1423,9 @@ impl Session {
             )
             .await
         {
+            if let Some(runtime) = self.external_input.lock().await.as_mut() {
+                runtime.poisoned = true;
+            }
             self.send_event(
                 &task.turn_context,
                 EventMsg::Error(error.to_error_event(/*message_prefix*/ None)),
@@ -1275,12 +1433,21 @@ impl Session {
             .await;
         }
 
+        if let Some(runtime) = self.external_input.lock().await.as_mut() {
+            runtime
+                .maintenance
+                .initial_inputs
+                .remove(&task.turn_context.sub_id);
+        }
         self.reject_realtime_handoffs_for_turn(&task.turn_context.sub_id)
             .await;
 
         session_task
             .abort(Arc::clone(self), Arc::clone(&task.turn_context))
             .await;
+        if let Err(err) = self.hold_abandoned_external_input_claims().await {
+            warn!(%err, "external input claim recovery required after task abort");
+        }
 
         if reason == TurnAbortReason::Interrupted {
             // Injection acknowledges queueing. Preserve accepted agent mail before

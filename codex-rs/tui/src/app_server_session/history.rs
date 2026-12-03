@@ -69,8 +69,12 @@ impl HistoryLoadBudget {
                 items: Some(HISTORY_ITEM_SCAN_LIMIT),
             };
         }
-        let rows = local_settings
-            .and_then(|settings| resize_reflow_max_rows(settings.terminal_resize_reflow()));
+        let rows = if scope == HistoryHydrationScope::Complete {
+            None
+        } else {
+            local_settings
+                .and_then(|settings| resize_reflow_max_rows(settings.terminal_resize_reflow()))
+        };
         let items = match (scope, config, rows) {
             (HistoryHydrationScope::Complete | HistoryHydrationScope::FullTranscript, _, _)
             | (HistoryHydrationScope::ThroughTurn(_), _, _)
@@ -381,6 +385,11 @@ impl AppServerSession {
             return Ok(());
         }
 
+        let scope = if self.presentation_version() == Some(1) {
+            HistoryHydrationScope::Complete
+        } else {
+            scope
+        };
         // A missing cursor in a paginated saved-chat resume means this stream was
         // empty when subscribed. An unanchored page would also contain later live events.
         let anchored = self.attachment_subscribed == Some(true);

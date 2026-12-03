@@ -254,6 +254,25 @@ async fn load_config_applies_optional_mcp_startup_grace() -> std::io::Result<()>
 }
 
 #[tokio::test]
+async fn load_config_resolves_thread_unload_enabled() -> anyhow::Result<()> {
+    let codex_home = tempdir()?;
+    for (toml, enabled) in [
+        ("", true),
+        ("thread_unload_enabled = true", true),
+        ("thread_unload_enabled = false", false),
+    ] {
+        let config = Config::load_from_base_config_with_overrides(
+            toml::from_str(toml)?,
+            ConfigOverrides::default(),
+            codex_home.abs(),
+        )
+        .await?;
+        assert_eq!(config.thread_unload_enabled, enabled);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_thread_unload_delay() -> anyhow::Result<()> {
     let codex_home = tempdir()?;
     for (toml, seconds) in [
@@ -14489,4 +14508,160 @@ fn sqlite_home_env_conflict_reports_an_override() -> std::io::Result<()> {
     assert!(warnings.is_empty());
 
     Ok(())
+}
+
+#[test]
+fn generated_image_history_parses_and_validates() {
+    let cfg = toml::from_str::<ConfigToml>(
+        "generated_image_history_max_inline = 20\ngenerated_image_history_keep = 3\n",
+    )
+    .expect("TOML deserialization should succeed");
+    assert_eq!(
+        (
+            cfg.generated_image_history_max_inline,
+            cfg.generated_image_history_keep
+        ),
+        (Some(20), Some(3))
+    );
+
+    let mut warnings = Vec::new();
+    let resolve = |max_inline, keep, warnings: &mut Vec<String>| {
+        super::resolve_generated_image_history(max_inline, keep, warnings)
+    };
+    // Absent max_inline: off, even with keep set.
+    assert_eq!(resolve(None, Some(3), &mut warnings), None);
+    assert_eq!(
+        resolve(Some(20), Some(3), &mut warnings),
+        Some(super::GeneratedImageHistory {
+            max_inline: 20,
+            keep: 3
+        })
+    );
+    // keep defaults to 5.
+    assert_eq!(
+        resolve(Some(20), None, &mut warnings),
+        Some(super::GeneratedImageHistory {
+            max_inline: 20,
+            keep: 5
+        })
+    );
+    assert!(warnings.is_empty());
+
+    // Invalid pairs turn the feature off with a warning instead of failing.
+    assert_eq!(resolve(Some(20), Some(0), &mut warnings), None);
+    assert_eq!(resolve(Some(5), None, &mut warnings), None);
+    assert_eq!(resolve(Some(3), Some(4), &mut warnings), None);
+    assert_eq!(warnings.len(), 3);
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.contains("generated_image_history_max_inline"))
+    );
+}
+
+#[tokio::test]
+async fn generated_image_history_loads_from_config_toml() -> std::io::Result<()> {
+    let load = |contents: Option<&'static str>| async move {
+        let codex_home = TempDir::new()?;
+        if let Some(contents) = contents {
+            std::fs::write(codex_home.path().join(CONFIG_TOML_FILE), contents)?;
+        }
+        ConfigBuilder::without_managed_config_for_tests()
+            .codex_home(codex_home.path().to_path_buf())
+            .fallback_cwd(Some(codex_home.path().to_path_buf()))
+            .build()
+            .await
+    };
+    assert_eq!(load(None).await?.generated_image_history, None);
+    assert_eq!(
+        load(Some("generated_image_history_max_inline = 12\n"))
+            .await?
+            .generated_image_history,
+        Some(super::GeneratedImageHistory {
+            max_inline: 12,
+            keep: 5
+        })
+    );
+    let invalid = load(Some(
+        "generated_image_history_max_inline = 4\ngenerated_image_history_keep = 4\n",
+    ))
+    .await?;
+    assert_eq!(invalid.generated_image_history, None);
+    assert!(
+        invalid
+            .startup_warnings
+            .iter()
+            .any(|warning| warning.contains("generated_image_history_max_inline = 4"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_context_v1_config_defaults_and_validation() -> anyhow::Result<()> {
+    for (text, enabled, percent) in [
+        ("", false, None),
+        (
+            "model_context_settings_v1 = true\nmodel_auto_compact_percent = 75",
+            true,
+            Some(75),
+        ),
+    ] {
+        let home = TempDir::new()?;
+        std::fs::write(home.path().join(CONFIG_TOML_FILE), text)?;
+        let config = ConfigBuilder::without_managed_config_for_tests()
+            .codex_home(home.path().to_path_buf())
+            .build()
+            .await?;
+        assert_eq!(config.model_context_settings_v1, enabled);
+        assert_eq!(config.model_auto_compact_percent, percent);
+        let manager = config.to_models_manager_config();
+        assert_eq!(manager.model_context_settings_v1, enabled);
+        assert_eq!(manager.model_auto_compact_percent, percent);
+    }
+    for text in [
+        "model_context_settings_v1 = true\nmodel_auto_compact_percent = 75\nmodel_auto_compact_token_limit = 100",
+        "model_auto_compact_percent = 0",
+        "model_auto_compact_percent = 101",
+    ] {
+        let home = TempDir::new()?;
+        std::fs::write(home.path().join(CONFIG_TOML_FILE), text)?;
+        assert!(
+            ConfigBuilder::without_managed_config_for_tests()
+                .codex_home(home.path().to_path_buf())
+                .build()
+                .await
+                .is_err(),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_context_v1_guardian_budget_honors_a_resolved_unknown_model_window() {
+    use codex_models_manager::manager::ModelsManager;
+    let manager = codex_models_manager::manager::StaticModelsManager::new(
+        None,
+        codex_protocol::openai_models::ModelsResponse { models: vec![] },
+        codex_models_manager::ModelOrigin::ExplicitConfig,
+    );
+    let mut config = test_config().await;
+    config.model_context_settings_v1 = true;
+    config.model_context_window = Some(800_000);
+    let model = manager
+        .get_model_info("unknown", &config.to_models_manager_config())
+        .await;
+    assert_eq!(config.guardian_input_token_limit(&model), 760_000);
+    config.model_context_window = None;
+    let model = manager
+        .get_model_info("unknown", &config.to_models_manager_config())
+        .await;
+    assert_eq!(model.resolved_context_window(), None);
+    assert_eq!(model.auto_compact_token_limit(), Some(244_800));
+    assert_eq!(config.guardian_input_token_limit(&model), 258_400);
+    config.model_context_settings_v1 = false;
+    let model = manager
+        .get_model_info("unknown", &config.to_models_manager_config())
+        .await;
+    assert_eq!(config.guardian_input_token_limit(&model), 121_600);
 }

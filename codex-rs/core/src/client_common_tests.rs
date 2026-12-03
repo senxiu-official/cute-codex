@@ -115,6 +115,7 @@ fn serializes_text_verbosity_when_set() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input,
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),
@@ -164,6 +165,7 @@ fn serializes_text_schema_with_strict_format() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input,
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),
@@ -227,6 +229,7 @@ fn omits_text_when_not_set() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input,
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),
@@ -253,6 +256,7 @@ fn serializes_flex_service_tier_when_set() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input: vec![],
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),

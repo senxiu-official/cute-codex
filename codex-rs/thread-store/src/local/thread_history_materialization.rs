@@ -1,4 +1,4 @@
-//! Reads durable history into bounded batches ending at complete records, each with a checkpoint.
+//! Streams durable history at complete checkpoints; legacy index migrations commit atomically.
 
 use std::io::BufRead;
 use std::io::BufReader;
@@ -101,6 +101,13 @@ async fn materialize_to_sqlite_with_state_db(
     flushed_len: Option<u64>,
 ) -> ThreadStoreResult<()> {
     let projection_state = super::thread_history::projection_state(store, thread_id).await?;
+    let previous_offset = projection_state
+        .as_ref()
+        .map_or(0, |state| state.next_byte_offset);
+    let rebuilding = projection_state
+        .as_ref()
+        .is_some_and(|state| state.external_input_version < 4);
+    let projection_state = projection_state.filter(|state| state.external_input_version == 4);
     let start_offset = projection_state
         .as_ref()
         .map_or(0, |state| state.next_byte_offset);
@@ -141,6 +148,54 @@ async fn materialize_to_sqlite_with_state_db(
     let expected_ordinal = projection_state
         .as_ref()
         .map_or(initial_ordinal, |state| state.next_ordinal);
+    if rebuilding {
+        // Validate the complete migration before replacing old rows. A failed or cancelled
+        // rebuild must not publish revision 4 for a partially rebuilt index.
+        let span = tracing::Span::current();
+        let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
+        let (projections, next_offset) = tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
+            let mut projections = Vec::new();
+            let mut next_offset = 0;
+            read_projection_batches_with_migration(
+                &rollout,
+                0,
+                initial_ordinal,
+                thread_id,
+                subagent_history_start_ordinal,
+                /*rebuilding*/ true,
+                || stop.is_closed(),
+                |batch, offset| {
+                    projections.extend(batch);
+                    next_offset = offset;
+                    Ok(())
+                },
+            )?;
+            if next_offset < previous_offset {
+                return Err(ThreadStoreError::Internal {
+                    message: "durable rollout shrank before index rebuild".into(),
+                });
+            }
+            Ok((projections, next_offset))
+        })
+        .await
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to join rollout projection rebuild: {err}"),
+        })??;
+        drop(keep_running);
+        if projections.is_empty() && next_offset == 0 {
+            return Ok(());
+        }
+        return super::thread_history::apply_projection(
+            store,
+            thread_id,
+            0,
+            next_offset,
+            initial_ordinal,
+            projections,
+        )
+        .await;
+    }
     pipeline::read_and_apply(
         store,
         thread_id,
@@ -160,6 +215,28 @@ fn read_projection_batches(
     expected_ordinal: u64,
     thread_id: ThreadId,
     subagent_history_start_ordinal: Option<u64>,
+    is_cancelled: impl Fn() -> bool,
+    emit: impl FnMut(Vec<RolloutProjectionStep>, u64) -> ThreadStoreResult<()>,
+) -> ThreadStoreResult<()> {
+    read_projection_batches_with_migration(
+        rollout,
+        start_offset,
+        expected_ordinal,
+        thread_id,
+        subagent_history_start_ordinal,
+        /*rebuilding*/ false,
+        is_cancelled,
+        emit,
+    )
+}
+
+fn read_projection_batches_with_migration(
+    rollout: &ProjectionRollout,
+    start_offset: u64,
+    expected_ordinal: u64,
+    thread_id: ThreadId,
+    subagent_history_start_ordinal: Option<u64>,
+    rebuilding: bool,
     is_cancelled: impl Fn() -> bool,
     mut emit: impl FnMut(Vec<RolloutProjectionStep>, u64) -> ThreadStoreResult<()>,
 ) -> ThreadStoreResult<()> {
@@ -195,6 +272,8 @@ fn read_projection_batches(
     let mut line_bytes = Vec::new();
     // Only project the newline-terminated prefix; leave a trailing partial record for the next
     // pass.
+    let mut external = codex_app_server_protocol::ExternalInputProjection::default();
+    let mut has_partial_record = false;
     let mut next_ordinal = expected_ordinal;
     let mut next_offset = start_offset;
     let mut line_start_offset = start_offset;
@@ -208,7 +287,11 @@ fn read_projection_batches(
         }
         // Flush only between complete records: an ordinal gap and its following line must
         // share a checkpoint. Byte-only progress from skipped records also bounds batches.
-        if next_offset - batch_start_offset >= BATCH_SOURCE_BYTES || batch.len() >= BATCH_STEPS {
+        // Never checkpoint half a canonical pair: a resumed reader has a fresh validator.
+        if !external.is_pending()
+            && (next_offset - batch_start_offset >= BATCH_SOURCE_BYTES
+                || batch.len() >= BATCH_STEPS)
+        {
             emit(std::mem::take(&mut batch), next_offset)?;
             batch_start_offset = next_offset;
         }
@@ -221,6 +304,9 @@ fn read_projection_batches(
             break;
         }
         if !line_bytes.ends_with(b"\n") {
+            // NUL crash residue is not a live partial record. Neither kind advances
+            // the checkpoint until a later append terminates it with a newline.
+            has_partial_record = !codex_rollout::is_crash_residue_line(&line_bytes);
             break;
         }
         let line_end_offset = line_start_offset
@@ -237,6 +323,23 @@ fn read_projection_batches(
             line_start_offset = line_end_offset;
             continue;
         }
+        if codex_rollout::is_crash_residue_line(&line_bytes) {
+            // Zero-filled range (possibly after a torn record prefix) left by a power loss during
+            // delayed allocation: skip it like a blank line. It is not a malformed record, so it
+            // never blocks external input.
+            warn!(
+                thread_id = %thread_id,
+                rollout_path = %rollout_path.display(),
+                line_start_byte_offset = line_start_offset,
+                line_end_byte_offset = line_end_offset,
+                expected_ordinal = next_ordinal,
+                "skipping crash residue (NUL bytes) rollout line during projection"
+            );
+            record_projection_anomaly(ProjectionAnomaly::CrashResidue);
+            next_offset = line_end_offset;
+            line_start_offset = line_end_offset;
+            continue;
+        }
         let value = match serde_json::from_slice::<serde_json::Value>(&line_bytes) {
             Ok(value) => value,
             Err(err) => {
@@ -249,6 +352,11 @@ fn read_projection_batches(
                     error = %err,
                     "skipping malformed rollout line during projection"
                 );
+                if rebuilding || external.is_pending() {
+                    return Err(ThreadStoreError::Internal {
+                        message: "unreadable history during external input projection".into(),
+                    });
+                }
                 record_projection_anomaly(ProjectionAnomaly::MalformedJson);
                 next_offset = line_end_offset;
                 line_start_offset = line_end_offset;
@@ -256,9 +364,35 @@ fn read_projection_batches(
             }
         };
         let raw_ordinal = value.get("ordinal").and_then(serde_json::Value::as_u64);
+        if codex_rollout::is_retired_rollout_line(&value) {
+            // Retired display-only records consume their ordinal without projecting an item.
+            if let Some(ordinal) = raw_ordinal.filter(|ordinal| *ordinal >= next_ordinal) {
+                let end_ordinal_exclusive =
+                    ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| ThreadStoreError::Internal {
+                            message: "rollout ordinal exceeds SQLite integer range".to_string(),
+                        })?;
+                batch.push(RolloutProjectionStep::SkippedOrdinalRange {
+                    start_ordinal: next_ordinal,
+                    end_ordinal_exclusive,
+                });
+                next_ordinal = end_ordinal_exclusive;
+            }
+            next_offset = line_end_offset;
+            line_start_offset = line_end_offset;
+            continue;
+        }
+        let is_external_record =
+            value.get("type").and_then(serde_json::Value::as_str) == Some("external_input");
         let line = match codex_rollout::decode_rollout_line(value) {
             Ok(line) => line,
             Err(err) => {
+                if rebuilding || is_external_record || external.is_pending() {
+                    return Err(ThreadStoreError::Internal {
+                        message: "unreadable external input history".into(),
+                    });
+                }
                 warn!(
                     thread_id = %thread_id,
                     rollout_path = %rollout_path.display(),
@@ -315,7 +449,17 @@ fn read_projection_batches(
         let changes = if is_inherited_subagent_history {
             ThreadHistoryChangeSet::default()
         } else {
-            project_rollout_line(&line)
+            let mut changes = project_rollout_line(&line);
+            if let Some(item) =
+                external
+                    .observe(&line.item)
+                    .map_err(|e| ThreadStoreError::Internal {
+                        message: e.to_string(),
+                    })?
+            {
+                changes.changed_items.push(item);
+            }
+            changes
         };
         let realtime_item = if is_inherited_subagent_history {
             None
@@ -392,12 +536,23 @@ fn read_projection_batches(
                 end_byte_offset: line_end_offset,
                 fallback_created_at_ms,
                 changes,
+                presentation: match &line.item {
+                    codex_rollout::RolloutItem::EventMsg(
+                        codex_protocol::protocol::EventMsg::PresentationAppended(record),
+                    ) => Some(record.clone()),
+                    _ => None,
+                },
                 realtime_item,
             },
         )));
         next_ordinal = next_line_ordinal;
         next_offset = line_end_offset;
         line_start_offset = line_end_offset;
+    }
+    if external.is_pending() || (rebuilding && has_partial_record) {
+        return Err(ThreadStoreError::Internal {
+            message: "partial history during external input projection".into(),
+        });
     }
     if reader.get_ref().limit() != 0 {
         return Err(thread_store_io_error(std::io::Error::new(
@@ -419,6 +574,7 @@ enum ProjectionAnomaly {
     DuplicateOrRegressedOrdinal,
     ForwardOrdinalGap,
     InvalidTimestamp,
+    CrashResidue,
 }
 
 impl ProjectionAnomaly {
@@ -430,6 +586,7 @@ impl ProjectionAnomaly {
             Self::DuplicateOrRegressedOrdinal => "duplicate_or_regressed_ordinal",
             Self::ForwardOrdinalGap => "forward_ordinal_gap",
             Self::InvalidTimestamp => "invalid_timestamp",
+            Self::CrashResidue => "crash_residue",
         }
     }
 }

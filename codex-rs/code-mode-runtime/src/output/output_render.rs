@@ -189,7 +189,7 @@ fn into_code_mode_output(item: FunctionCallOutputContentItem) -> OutputItem {
             audio: AudioReference::File { .. },
         }
         | FunctionCallOutputContentItem::InputImage {
-            image: ImageReference::File { .. },
+            image: ImageReference::File { .. } | ImageReference::Saved { .. },
             ..
         } => {
             unreachable!("output truncation must not introduce new content types")

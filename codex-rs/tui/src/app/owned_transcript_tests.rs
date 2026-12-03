@@ -38,6 +38,7 @@ pub(in crate::app) fn attach_thread(app: &mut App, thread_id: ThreadId) {
         read_only_history: false,
         thread_settings_confirmed: true,
         primary_environment_cwd: None,
+        presentation_timeline: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,

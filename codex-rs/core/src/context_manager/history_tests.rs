@@ -855,6 +855,7 @@ fn developer_msg_with_fragments(texts: &[&str]) -> ResponseItem {
 
 fn reference_context_item() -> TurnContextItem {
     TurnContextItem {
+        owner_input_batch: None,
         turn_id: Some("reference-turn".to_string()),
         root_turn_id: None,
         direct_only_tool_namespaces: None,

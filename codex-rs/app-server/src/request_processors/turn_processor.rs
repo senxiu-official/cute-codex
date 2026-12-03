@@ -24,6 +24,45 @@ use codex_utils_path_uri::PathUri;
 
 use crate::image_url::REMOTE_IMAGE_URL_ERROR;
 use crate::image_url::is_remote_image_url;
+use crate::thread_state::ThreadState;
+
+fn turn_input_submission_error(
+    details: &CodexErrorDetails,
+    message: String,
+    owner_batch: bool,
+    admission_attempted: bool,
+) -> JSONRPCErrorError {
+    match details {
+        CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+        _ => {
+            let mut error = internal_error(message);
+            if owner_batch {
+                error.data = Some(if admission_attempted {
+                    serde_json::json!({ "outcomeUnknown": true })
+                } else {
+                    serde_json::json!({ "ownerInputBatchNotSubmitted": "preparation_failed" })
+                });
+            }
+            error
+        }
+    }
+}
+
+fn owner_batch_not_submitted_error(reason: &NotSubmittedReason) -> JSONRPCErrorError {
+    let reason_code = match reason {
+        NotSubmittedReason::NotIdle => "not_idle",
+        NotSubmittedReason::PendingTriggerTurn => "pending_trigger_turn",
+        NotSubmittedReason::PlanMode => "plan_mode",
+        NotSubmittedReason::ServerDraining => "server_draining",
+        NotSubmittedReason::OwnerInputBatchHistoryUnavailable => "history_unavailable",
+        NotSubmittedReason::OwnerInputBatchRecoveryRequired => "recovery_required",
+        NotSubmittedReason::OwnerInputBatchHookBlocked => "hook_blocked",
+        _ => "not_submitted",
+    };
+    let mut error = invalid_request(format!("ownerInputs not submitted: {reason_code}"));
+    error.data = Some(serde_json::json!({ "ownerInputBatchNotSubmitted": reason_code }));
+    error
+}
 
 pub(super) fn validate_user_input_image_urls(
     input: &[V2UserInput],
@@ -350,6 +389,46 @@ impl TurnRequestProcessor {
         result.map(|response| response.map(Into::into))
     }
 
+    /// ExternalInput owner stop of one turn. Unlike `turn/interrupt`, this
+    /// leaves the external-input gate open; it responds once the turn aborts.
+    /// The caller has already checked the launch binding.
+    pub(crate) async fn turn_interrupt_keeping_external_input(
+        &self,
+        request_id: &ConnectionRequestId,
+        thread_id: &str,
+        turn_id: String,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (thread_uuid, thread) = self.load_thread(thread_id).await?;
+        let thread_state = self.thread_state_manager.thread_state(thread_uuid).await;
+        {
+            let mut state = thread_state.lock().await;
+            if state.listener_shutdown
+                || (state.shutdown_drain.is_some() && !state.listener_matches(&thread))
+            {
+                return Err(invalid_request(
+                    "thread runtime is no longer accepting interrupts",
+                ));
+            }
+            state
+                .pending_interrupts
+                .push((turn_id.clone(), request_id.clone()));
+        }
+        self.outgoing
+            .record_request_turn_id(request_id, &turn_id)
+            .await;
+        if thread.interrupt_turn_keeping_external_input(&turn_id).await {
+            return Ok(None);
+        }
+        thread_state
+            .lock()
+            .await
+            .pending_interrupts
+            .retain(|(_, pending_request_id)| pending_request_id != request_id);
+        let error = invalid_request(format!("turn {turn_id} is not active"));
+        self.track_error_response(request_id, &error, /*error_type*/ None);
+        Err(error)
+    }
+
     pub(crate) async fn thread_realtime_start(
         &self,
         request_id: &ConnectionRequestId,
@@ -582,6 +661,15 @@ impl TurnRequestProcessor {
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
+        params
+            .validate_owner_input_batch()
+            .map_err(invalid_request)?;
+        if let Some(prefix) = &params.owner_inputs {
+            for owner in prefix {
+                validate_user_input_image_urls(&owner.input)?;
+                Self::validate_v2_input_limit(&owner.input)?;
+            }
+        }
         let (thread_id, thread) =
             self.load_thread(&params.thread_id)
                 .await
@@ -719,9 +807,26 @@ impl TurnRequestProcessor {
             )
             .await?;
 
+        let owner_batch = params.owner_inputs.is_some();
+        let batch_admission = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let submission = thread
             .start_or_steer_turn(
                 TurnInputRequest::new(input)
+                    .with_owner_input_batch_admission(Arc::clone(&batch_admission))
+                    .with_owner_inputs(params.owner_inputs.map(|prefix| {
+                        prefix
+                            .into_iter()
+                            .map(|owner| codex_protocol::turn_input::OwnerInput {
+                                client_user_message_id: owner.client_user_message_id,
+                                input: owner
+                                    .input
+                                    .into_iter()
+                                    .map(V2UserInput::into_core)
+                                    .collect(),
+                            })
+                            .collect()
+                    }))
+                    .with_owner_carries(params.owner_carries.unwrap_or_default())
                     .with_thread_settings(thread_settings)
                     .on_start(TurnStartOptions {
                         turn_trigger: params.turn_trigger,
@@ -740,10 +845,12 @@ impl TurnRequestProcessor {
             )
             .await
             .map_err(|err| {
-                let error = match err.details() {
-                    CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
-                    _ => internal_error(format!("failed to submit turn input: {err}")),
-                };
+                let error = turn_input_submission_error(
+                    err.details(),
+                    format!("failed to submit turn input: {err}"),
+                    owner_batch,
+                    batch_admission.load(std::sync::atomic::Ordering::Acquire),
+                );
                 self.track_error_response(&request_id, &error, /*error_type*/ None);
                 error
             })?;
@@ -762,7 +869,9 @@ impl TurnRequestProcessor {
                 root_turn_id,
             } => (turn_id, root_turn_id, false),
             TurnInputSubmission::NotSubmitted { reason } => {
-                let error = if reason == NotSubmittedReason::ServerDraining {
+                let error = if owner_batch {
+                    owner_batch_not_submitted_error(&reason)
+                } else if reason == NotSubmittedReason::ServerDraining {
                     crate::error_code::server_draining_error()
                 } else {
                     internal_error(format!("failed to submit turn input: {reason:?}"))
@@ -1164,6 +1273,7 @@ impl TurnRequestProcessor {
                     content: mapped_items,
                     client_id: params.client_user_message_id,
                 })
+                .with_owner_carries(params.owner_carries.unwrap_or_default())
                 .with_additional_context(additional_context)
                 .with_responses_metadata(params.responsesapi_client_metadata)
                 .with_responses_metadata_patch(params.responsesapi_client_metadata_patch),
@@ -1245,7 +1355,11 @@ impl TurnRequestProcessor {
                         None,
                     ),
                     NotSubmittedReason::PendingTriggerTurn
+                    | NotSubmittedReason::OwnerInputBatchHistoryUnavailable
+                    | NotSubmittedReason::OwnerInputBatchRecoveryRequired
+                    | NotSubmittedReason::OwnerInputBatchHookBlocked
                     | NotSubmittedReason::PlanMode
+                    | NotSubmittedReason::Interrupted
                     | NotSubmittedReason::Superseded => (
                         "no active turn to steer".to_string(),
                         None,
@@ -1542,7 +1656,7 @@ impl TurnRequestProcessor {
 
         // Startup interrupts have no target and are acknowledged on submission.
         if turn_id.is_empty() {
-            self.submit_core_op(request_id, thread.as_ref(), Op::Interrupt)
+            self.submit_owner_interrupt(request_id, thread.as_ref())
                 .await
                 .map_err(|err| internal_error(format!("failed to interrupt startup: {err}")))?;
             return Ok(Some(TurnInterruptResponse {}));
@@ -1562,7 +1676,12 @@ impl TurnRequestProcessor {
                     "thread runtime is no longer accepting interrupts",
                 ));
             }
-            let listener_turn_id = thread_state.active_turn_id();
+            validate_interrupt_turn_id(
+                &thread_state,
+                &turn_id,
+                matches!(thread.agent_status().await, AgentStatus::Running),
+            )?;
+            let listener_turn_id = thread_state.running_turn_id();
             if let Some(active_turn_id) = listener_turn_id
                 && active_turn_id != turn_id
             {
@@ -1614,7 +1733,7 @@ impl TurnRequestProcessor {
         }
 
         match self
-            .submit_core_op(request_id, thread.as_ref(), Op::Interrupt)
+            .submit_owner_interrupt(request_id, thread.as_ref())
             .await
         {
             Ok(_) => Ok(None),
@@ -1634,6 +1753,16 @@ impl TurnRequestProcessor {
         }
     }
 
+    async fn submit_owner_interrupt(
+        &self,
+        request_id: &ConnectionRequestId,
+        thread: &CodexThread,
+    ) -> CodexResult<String> {
+        thread
+            .submit_owner_interrupt_with_trace(self.request_trace_context(request_id).await)
+            .await
+    }
+
     fn listener_task_context(&self) -> ListenerTaskContext {
         ListenerTaskContext {
             thread_manager: Arc::clone(&self.thread_manager),
@@ -1642,6 +1771,7 @@ impl TurnRequestProcessor {
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
             codex_home: self.config.codex_home.to_path_buf(),
+            thread_unload_enabled: self.config.thread_unload_enabled,
             skills_watcher: Arc::clone(&self.skills_watcher),
             turn_cost_worker: self.turn_cost_worker.clone(),
         }
@@ -1680,3 +1810,127 @@ fn interrupt_terminal_turn_id<'a>(state: &'a ThreadState, turn_id: &'a str) -> O
 #[cfg(test)]
 #[path = "turn_interrupt_tests.rs"]
 mod turn_interrupt_tests;
+
+fn validate_interrupt_turn_id(
+    state: &ThreadState,
+    turn_id: &str,
+    is_running: bool,
+) -> Result<(), JSONRPCErrorError> {
+    if let Some(active_turn_id) = state.running_turn_id() {
+        if active_turn_id != turn_id {
+            return Err(invalid_request(format!(
+                "expected active turn id {turn_id} but found {active_turn_id}"
+            )));
+        }
+    } else if state.active_turn_id() == Some(turn_id)
+        || state.last_terminal_turn_id.as_deref() == Some(turn_id)
+        || !is_running
+    {
+        // Core can start a new turn before its TurnStarted reaches the display.
+        // A retained terminal display ID still cannot name that new turn.
+        return Err(invalid_request("no active turn to interrupt"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::TurnAbortedEvent;
+    use codex_protocol::protocol::TurnStartedEvent;
+
+    #[test]
+    fn owner_batch_submission_error_wire_marks_unknown_but_not_refusal_or_legacy() {
+        let fatal = CodexErrorDetails::Fatal("opaque failure".into());
+        let unknown = turn_input_submission_error(&fatal, "opaque failure".into(), true, true);
+        let wire = serde_json::to_value(unknown).unwrap();
+        assert_eq!(wire["code"], -32603);
+        assert_eq!(wire["data"]["outcomeUnknown"], true);
+
+        let refusal = turn_input_submission_error(
+            &CodexErrorDetails::InvalidRequest("already admitted".into()),
+            "unused".into(),
+            true,
+            false,
+        );
+        assert_eq!(refusal.code, -32600);
+        assert!(refusal.data.is_none());
+        let legacy = turn_input_submission_error(&fatal, "opaque failure".into(), false, false);
+        assert_eq!(legacy.code, -32603);
+        assert!(legacy.data.is_none());
+        let before_admission =
+            turn_input_submission_error(&fatal, "opaque failure".into(), true, false);
+        assert_eq!(
+            before_admission.data,
+            Some(serde_json::json!({
+                "ownerInputBatchNotSubmitted": "preparation_failed"
+            }))
+        );
+        for (reason, code) in [
+            (NotSubmittedReason::NotIdle, "not_idle"),
+            (
+                NotSubmittedReason::PendingTriggerTurn,
+                "pending_trigger_turn",
+            ),
+            (NotSubmittedReason::PlanMode, "plan_mode"),
+            (
+                NotSubmittedReason::OwnerInputBatchHistoryUnavailable,
+                "history_unavailable",
+            ),
+            (
+                NotSubmittedReason::OwnerInputBatchRecoveryRequired,
+                "recovery_required",
+            ),
+        ] {
+            let wire = serde_json::to_value(owner_batch_not_submitted_error(&reason)).unwrap();
+            assert_eq!(wire["code"], -32600);
+            assert_eq!(wire["data"]["ownerInputBatchNotSubmitted"], code);
+            assert!(wire["data"].get("outcomeUnknown").is_none());
+        }
+    }
+
+    fn started(turn_id: &str) -> EventMsg {
+        EventMsg::TurnStarted(TurnStartedEvent {
+            turn_id: turn_id.into(),
+            turn_attribution: None,
+            root_turn_id: None,
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: Default::default(),
+        })
+    }
+
+    #[test]
+    fn stale_display_turn_interrupt_is_refused_during_new_core_turn_projection_gap() {
+        let mut state = ThreadState::default();
+        state.track_current_turn_event("stopped", &started("stopped"));
+        state.track_current_turn_event(
+            "stopped",
+            &EventMsg::TurnAborted(TurnAbortedEvent {
+                turn_id: Some("stopped".into()),
+                root_turn_id: None,
+                reason: codex_protocol::protocol::TurnAbortReason::Interrupted,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
+            }),
+        );
+        // A later terminal event can replace this marker while display history
+        // still retains the stopped turn. Core is already running the next turn.
+        state.last_terminal_turn_id = Some("later-terminal".into());
+        assert_eq!(state.running_turn_id(), None);
+        assert_eq!(state.active_turn_id(), Some("stopped"));
+        let error = validate_interrupt_turn_id(&state, "stopped", true).unwrap_err();
+        assert_eq!(error.code, -32600);
+        assert_eq!(error.message, "no active turn to interrupt");
+        assert!(validate_interrupt_turn_id(&state, "new", true).is_ok());
+        assert!(validate_interrupt_turn_id(&state, "new", false).is_err());
+
+        state.track_current_turn_event("new", &started("new"));
+        assert!(validate_interrupt_turn_id(&state, "new", true).is_ok());
+        assert!(validate_interrupt_turn_id(&state, "stopped", true).is_err());
+    }
+}

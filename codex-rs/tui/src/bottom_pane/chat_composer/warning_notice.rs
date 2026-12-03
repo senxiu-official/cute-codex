@@ -6,7 +6,9 @@ use super::*;
 use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
 
 pub(super) fn before_warning(mut area: Rect, warning: Option<Rect>) -> Rect {
-    if let Some(warning) = warning {
+    if let Some(warning) =
+        warning.filter(|warning| warning.y >= area.y && warning.y < area.bottom())
+    {
         area.width = warning.x.saturating_sub(area.x).saturating_sub(/*rhs*/ 2);
     }
     area

@@ -21,6 +21,7 @@ mod listener_shutdown_tests;
 
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
+    pub(super) thread_unload_enabled: bool,
     pub(super) thread_manager: Arc<ThreadManager>,
     pub(super) thread_state_manager: ThreadStateManager,
     pub(super) outgoing: Arc<OutgoingMessageSender>,
@@ -336,6 +337,7 @@ async fn start_listener(
     listener_state: ListenerStateCandidate,
     startup: ListenerStartup<'_>,
 ) -> ListenerStartOutcome {
+    let thread_unload_enabled = listener_task_context.thread_unload_enabled;
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let (drained_tx, drained_rx) = watch::channel(false);
     let config_snapshot = conversation.config_snapshot().await;
@@ -609,7 +611,7 @@ async fn start_listener(
                     } else {
                         None
                     }
-                } => {
+                }, if thread_unload_enabled => {
                     let Some(_idle_guard) = idle_guard else {
                         break false;
                     };

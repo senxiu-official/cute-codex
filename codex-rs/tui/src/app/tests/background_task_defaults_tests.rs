@@ -136,7 +136,7 @@ async fn command_center_new_keeps_startup_draft_visible_through_handoff() -> Res
 }
 
 #[tokio::test]
-async fn review_regression_agents_overview_creation_is_fresh_but_returning_is_not() -> Result<()> {
+async fn agents_overview_preserves_model_gated_astra_sparkle_on_return() -> Result<()> {
     let render = |chat: &ChatWidget| {
         crate::terminal_palette::with_test_default_colors(
             crate::terminal_probe::DefaultColors {
@@ -178,10 +178,11 @@ async fn review_regression_agents_overview_creation_is_fresh_but_returning_is_no
             .await?;
         assert_eq!(app.chat_widget.thread_id(), Some(original));
         let returned = render(&app.chat_widget);
-        assert!(!has_stars(&returned));
+        // Astra's starfield follows the effective model, including resumed tasks.
+        assert!(has_stars(&returned));
         app.chat_widget
             .on_sparkle_model_selected_from_picker("gpt-6-astra");
-        assert!(!has_stars(&render(&app.chat_widget)));
+        assert!(has_stars(&render(&app.chat_widget)));
         if model == "gpt-6-astra" {
             let before_footer = |output: &str| {
                 output

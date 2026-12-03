@@ -156,6 +156,7 @@ async fn forward_ops_preserves_submission_trace_context() {
     let submission = Submission {
         id: "sub-1".to_string(),
         op: Op::Interrupt.into(),
+        owner_stop: false,
         turn_extension_init: None,
         trace: Some(codex_protocol::protocol::W3cTraceContext {
             traceparent: Some(
@@ -177,6 +178,10 @@ async fn forward_ops_preserves_submission_trace_context() {
         .expect("forwarded submission missing");
     assert_eq!("sub-1", forwarded.id);
     assert!(matches!(forwarded.op.as_protocol(), Some(Op::Interrupt)));
+    assert!(
+        !forwarded.owner_stop,
+        "internal forwarding is not owner Stop"
+    );
     assert_eq!(
         forwarded.trace,
         Some(codex_protocol::protocol::W3cTraceContext {

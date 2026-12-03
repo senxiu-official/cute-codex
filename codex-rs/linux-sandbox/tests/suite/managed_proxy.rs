@@ -277,7 +277,7 @@ async fn assert_seccomp_filtered_namespace_reaper(
         &[
             "bash",
             "-c",
-            "if [ ! -r /proc/self/status ] || [ ! -r /proc/1/status ] || [ \"$(readlink /proc/1/ns/pid 2>/dev/null)\" != \"$(readlink /proc/self/ns/pid 2>/dev/null)\" ]; then printf 'namespace proc unavailable\\n'; exit 0; fi; printf '%s\\n' \"$PPID\"; awk '$1 == \"Seccomp:\" && FNR == NR { print $2 } $1 == \"Seccomp_filters:\" { print $2 }' /proc/1/status /proc/self/status",
+            r#"proc_pid=; while read -r key value rest; do [ "$key" != Pid: ] || proc_pid=$value; done < /proc/self/status; if [ ! -r /proc/1/status ] || [ "$proc_pid" != "$$" ]; then printf 'namespace proc unavailable\n'; exit 0; fi; printf '%s\n' "$PPID"; awk '$1 == "Seccomp:" && FNR == NR { print $2 } $1 == "Seccomp_filters:" { print $2 }' /proc/1/status /proc/self/status"#,
         ],
         permission_profile,
         allow_network_for_proxy,
@@ -301,6 +301,42 @@ async fn assert_seccomp_filtered_namespace_reaper(
         output.stdout,
         format!("1\n2\n{expected_filter_count}\n{expected_filter_count}\n").as_bytes()
     );
+}
+
+#[tokio::test]
+async fn sandboxed_commands_do_not_inherit_launcher_pidfd() {
+    if should_skip_bwrap_tests().await {
+        eprintln!("skipping bwrap test: bubblewrap is unavailable");
+        return;
+    }
+    let mut env = create_env_from_core_vars();
+    strip_proxy_env(&mut env);
+    let output = run_linux_sandbox_direct(
+        &[
+            "bash",
+            "-c",
+            r#"for fd in /proc/self/fd/*; do
+            case "$(readlink "$fd" 2>/dev/null)" in
+                'anon_inode:[pidfd]') printf 'leaked launcher pidfd\n'; exit 1 ;;
+            esac
+        done
+        if [ "$PPID" = 1 ] && ls /proc/1/fd >/dev/null 2>&1; then
+            printf 'namespace reaper descriptors accessible\n'; exit 1
+        fi
+        printf 'no launcher pidfd\n'"#,
+        ],
+        &PermissionProfile::read_only(),
+        false,
+        env,
+        NETWORK_TIMEOUT_MS,
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"no launcher pidfd\n");
 }
 
 #[tokio::test]

@@ -125,7 +125,7 @@ impl NodeReplContext<'_> {
                         matches!(
                             item,
                             Image {
-                                image: ImageReference::Inline { .. },
+                                image: ImageReference::Inline { .. } | ImageReference::Saved { .. },
                                 ..
                             }
                         )
@@ -187,7 +187,23 @@ impl NodeReplContext<'_> {
                         image: ImageReference::Inline { image_url },
                         ..
                     } if self.mode == NodeReplReviewEvidenceMode::Multimodal
-                        && seen_images.insert(image_url) =>
+                        && seen_images.insert(("inline", image_url.as_str(), "", 0u64)) =>
+                    {
+                        inputs.push(crate::Budgeted::optional(
+                            item.clone(),
+                            crate::BudgetPriority::Image,
+                        ))
+                    }
+                    Image {
+                        image: ImageReference::Saved { saved_image },
+                        ..
+                    } if self.mode == NodeReplReviewEvidenceMode::Multimodal
+                        && seen_images.insert((
+                            "saved",
+                            saved_image.sha256.as_str(),
+                            saved_image.mime_type.as_str(),
+                            saved_image.byte_size,
+                        )) =>
                     {
                         inputs.push(crate::Budgeted::optional(
                             item.clone(),

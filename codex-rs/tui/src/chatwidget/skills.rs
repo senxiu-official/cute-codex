@@ -147,7 +147,7 @@ impl ChatWidget {
         &mut self,
         response: SkillsListResponse,
     ) -> Vec<SkillErrorInfo> {
-        let (skills, errors) = response
+        let Some((skills, errors)) = response
             .data
             .into_iter()
             .find(|entry| {
@@ -158,7 +158,10 @@ impl ChatWidget {
                 .is_ok_and(|cwd| cwd == self.current_cwd)
             })
             .map(|entry| (entry.skills, entry.errors))
-            .unwrap_or_default();
+        else {
+            // A late response for another session must not clear the current catalog.
+            return Vec::new();
+        };
         self.skills_all = skills;
         self.set_skills(Some(enabled_skills_for_mentions(&self.skills_all)));
         errors

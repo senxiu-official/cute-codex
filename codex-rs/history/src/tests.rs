@@ -1184,7 +1184,8 @@ fn rollout_item_variants_preserve_existing_payload_shapes() -> Result<()> {
 fn rollout_item_schema_matches_tagged_payload_and_sibling_metadata() -> Result<()> {
     let schema = serde_json::to_value(schemars::schema_for!(RolloutItem))?;
     let variants = schema["oneOf"].as_array().expect("rollout variants");
-    assert_eq!(variants.len(), 13);
+    // Cutex adds the opaque ExternalInput rollout record to the upstream set.
+    assert_eq!(variants.len(), 14);
 
     for variant in variants {
         let required = variant["required"].as_array().expect("required fields");
@@ -1549,5 +1550,31 @@ fn dynamic_tools_updates_survive_replay_and_explicit_clear() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn turn_context_foreign_and_unc_permissions_serialize_without_filesystem_access() -> Result<()> {
+    let RolloutItem::TurnContext(mut context) = turn_context_with_disabled_plugins(None)? else {
+        unreachable!();
+    };
+    let roots = [
+        "file:///workspace/profile",
+        "file:///C:/Work/Profile",
+        "file://server/share/profile",
+    ]
+    .map(|root| root.parse().expect("valid profile root"));
+    context.permission_profile = PermissionProfile::workspace_write_with_path_uris(
+        &roots,
+        NetworkSandboxPolicy::Restricted,
+        true,
+        true,
+    );
+    let expected = context.permission_profile.clone();
+    let encoded = serde_json::to_string(&RolloutItem::TurnContext(context))?;
+    let RolloutItem::TurnContext(decoded) = serde_json::from_str(&encoded)? else {
+        unreachable!();
+    };
+    assert_eq!(decoded.permission_profile, expected);
     Ok(())
 }

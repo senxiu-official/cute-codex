@@ -2843,13 +2843,13 @@ async fn archive_progress_scenario(owned_screen: bool) -> Result<()> {
 
     // The handler drew this frame before it waited for either cleanup reply.
     let rendered = buffer_text(tui.terminal.previous_buffer());
-    insta::assert_snapshot!(
+    assert_eq!(
         rendered
             .lines()
             .find(|line| line.contains("Archiving"))
             .expect("archive progress hint")
             .trim(),
-        @"Archiving…"
+        "Archiving…"
     );
     assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
     assert!(app.side_threads.contains_key(&side_id));
@@ -5881,9 +5881,12 @@ async fn change_directory_scenario() -> Result<()> {
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
     app.harness_overrides.permission_profile = Some(PermissionProfile::workspace_write());
+    // Trust keys and rebuilt destination configurations use the same physical paths,
+    // even when the test TEMP directory was reached through a Windows junction.
+    let root = dunce::canonicalize(codex_home.path())?;
     let names = ["root", "trusted", "unknown", "untrusted", "p", "failure"];
     let [current, trusted, unknown, untrusted, mismatch, failed] =
-        names.map(|name| codex_home.path().join(name));
+        names.map(|name| root.join(name));
     fs::create_dir_all(&current)?;
     for directory in [&trusted, &unknown, &untrusted, &mismatch, &failed] {
         fs::create_dir_all(directory.join(".codex"))?;

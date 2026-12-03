@@ -426,7 +426,7 @@ pub(crate) async fn handle_output_item_done(
                 .services
                 .executed_tool_calls
                 .observe_non_dispatched_call(&item);
-            let finalized_turn_item = finalize_non_tool_response_item(
+            let mut finalized_turn_item = finalize_non_tool_response_item(
                 ctx.sess.as_ref(),
                 TurnItemContributorPolicy::Run(ctx.turn_store.as_ref()),
                 &item,
@@ -436,25 +436,27 @@ pub(crate) async fn handle_output_item_done(
             let finalized_facts = finalized_turn_item
                 .as_ref()
                 .map(|finalized| finalized.facts.clone());
-            if let Some(mut finalized_turn_item) = finalized_turn_item {
-                if previously_active_item.is_none() {
-                    ctx.sess
-                        .emit_turn_item_started(
-                            &ctx.step_context.turn,
-                            &finalized_turn_item.turn_item,
-                        )
-                        .await;
-                }
-
-                apply_answer_moderation(&mut finalized_turn_item.turn_item, moderation);
-                ctx.sess
-                    .emit_turn_item_completed_with_metadata(
-                        &ctx.step_context.turn,
-                        finalized_turn_item.turn_item,
-                        finalized_turn_item.content_token_count,
-                        /*user_input_extension_data*/ None,
-                    )
-                    .await;
+            if let Some(finalized) = &mut finalized_turn_item {
+                apply_answer_moderation(&mut finalized.turn_item, moderation);
+            }
+            let is_text = finalized_turn_item.as_ref().is_some_and(|finalized| {
+                matches!(
+                    finalized.turn_item,
+                    TurnItem::AgentMessage(_) | TurnItem::Reasoning(_)
+                )
+            });
+            let commit = if is_text {
+                Some(ctx.step_context.turn.text_terminal_commit.lock().await)
+            } else {
+                None
+            };
+            if let Some(finalized) = &mut finalized_turn_item {
+                ctx.step_context
+                    .turn
+                    .open_text_items
+                    .lock()
+                    .await
+                    .stage_completed(&item, &mut finalized.turn_item);
             }
             record_completed_response_item_with_finalized_facts(
                 ctx.sess.as_ref(),
@@ -464,6 +466,45 @@ pub(crate) async fn handle_output_item_done(
             )
             .await;
 
+            let mut mirror = None;
+            if let Some(finalized_turn_item) = finalized_turn_item {
+                if previously_active_item.is_none() {
+                    ctx.sess
+                        .emit_turn_item_started(
+                            &ctx.step_context.turn,
+                            &finalized_turn_item.turn_item,
+                        )
+                        .await;
+                }
+
+                if is_text {
+                    mirror = Some(
+                        ctx.sess
+                            .emit_turn_item_completed_in_commit(
+                                &ctx.step_context.turn,
+                                finalized_turn_item.turn_item,
+                                finalized_turn_item.content_token_count,
+                            )
+                            .await,
+                    );
+                } else {
+                    ctx.sess
+                        .emit_turn_item_completed_with_metadata(
+                            &ctx.step_context.turn,
+                            finalized_turn_item.turn_item,
+                            finalized_turn_item.content_token_count,
+                            /*user_input_extension_data*/ None,
+                        )
+                        .await;
+                }
+            }
+            if is_text && let Err(error) = ctx.sess.flush_rollout().await {
+                tracing::warn!(%error, "failed to flush canonical text commit");
+            }
+            drop(commit);
+            if let Some(event) = mirror {
+                ctx.sess.mirror_committed_event(&event).await;
+            }
             output.last_agent_message = finalized_facts.and_then(|facts| facts.last_agent_message);
         }
         // The tool request should be answered directly (or was denied); push that response into the transcript.

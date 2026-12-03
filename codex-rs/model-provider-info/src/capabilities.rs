@@ -19,6 +19,10 @@ pub struct ModelProviderCapabilities {
     pub external_web_access: Option<bool>,
     /// Remote context-compaction protocol; omission preserves provider defaults.
     pub remote_compaction: Option<RemoteCompactionSupport>,
+    /// Cutex fork: send base instructions in the top-level Responses `instructions` field
+    /// (the pre-0.162 request shape) instead of a prefixed `developer` input message, for
+    /// Responses-compatible providers that reject developer-role instructions. Default false.
+    pub instructions_field: Option<bool>,
 }
 
 /// Remote context-compaction protocols supported by a model provider.

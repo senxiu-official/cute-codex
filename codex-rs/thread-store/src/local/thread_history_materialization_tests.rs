@@ -3121,6 +3121,85 @@ async fn projection_store(codex_home: &Path) -> LocalThreadStore {
     LocalThreadStore::new(config, Some(state_db))
 }
 
+/// A generated image whose bytes were saved to `saved_path` reaches the rollout
+/// file by path only (the base64 `result` is several MB per image; one owner machine,
+/// 2026-10-22: 163 images, 1.5 GB). The live writer path is the one every
+/// session append takes.
+#[tokio::test]
+async fn saved_generated_images_reach_the_rollout_by_path_only() {
+    use codex_extension_items::ExtensionItem;
+    use codex_extension_items::image_generation::GeneratedImageRef;
+    use codex_extension_items::image_generation::ImageGenerationItem;
+
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let thread_id = ThreadId::default();
+    create_paginated_thread(&store, thread_id).await;
+    let saved = home
+        .path()
+        .join("generated_images")
+        .join("call-1.png")
+        .abs();
+    let result = "QUJD".repeat(500_000);
+    let image = |saved_path| {
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id,
+            turn_id: "turn-1".to_string(),
+            item: TurnItem::Extension(ExtensionItem::ImageGeneration(ImageGenerationItem {
+                id: "call-1".to_string(),
+                status: "completed".to_string(),
+                revised_prompt: Some("a cat".to_string()),
+                image: GeneratedImageRef::Inline {
+                    result: result.clone(),
+                },
+                transparent_background: None,
+                failure: None,
+                saved_path,
+                input_images: Vec::new(),
+                imagegen_request_id: None,
+                generation_id: None,
+            })),
+            started_at_ms: Some(1),
+            completed_at_ms: 2,
+        }))
+    };
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![
+                turn_started("turn-1"),
+                image(Some(saved.clone())),
+                image(None),
+                turn_completed("turn-1"),
+            ],
+        })
+        .await
+        .expect("append paginated items");
+    store.flush_thread(thread_id).await.expect("flush");
+    let rollout_path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    let text = fs::read_to_string(rollout_path.as_path()).expect("read rollout");
+    let image_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("image_gen.generation"))
+        .collect();
+    assert_eq!(image_lines.len(), 2);
+    assert!(
+        image_lines[0].len() < 2_000,
+        "saved image persisted by path: {} bytes",
+        image_lines[0].len()
+    );
+    assert!(image_lines[0].contains("call-1.png"));
+    assert!(
+        image_lines[1].contains(&result),
+        "an unsaved image keeps its only copy"
+    );
+    store.shutdown_thread(thread_id).await.expect("shutdown");
+}
+
 async fn create_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId) {
     create_paginated_subagent_thread(
         store, thread_id, /*history_base*/ None, /*subagent_history_start_ordinal*/ None,
@@ -3331,4 +3410,743 @@ fn append_suffix(rollout_path: &std::path::Path, suffix: &str) {
         .expect("open rollout suffix");
     file.write_all(suffix.as_bytes()).expect("append suffix");
     file.flush().expect("flush suffix");
+}
+
+#[tokio::test]
+async fn retired_inter_agent_display_records_rebuild_without_rows() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::default();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![turn_started("turn-1")],
+        })
+        .await
+        .expect("append turn start");
+    let rollout_path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    // A K-format display record written by older Cutex builds; current types cannot decode it.
+    let retired = serde_json::json!({
+        "timestamp": "2025-01-01T00:00:00.000Z", "ordinal": 2, "type": "event_msg",
+        "payload": {"type": "item_completed", "thread_id": thread_id.to_string(), "turn_id": "turn-1",
+            "item": {"type": "InterAgentMessage", "id": "old-id", "author": "/root/worker",
+                "recipient": "/root", "otherRecipients": [], "content": "DISPLAY_ONLY_SENTINEL",
+                "deliveryMode": "interrupt"}}
+    });
+    append_suffix(
+        rollout_path.as_path(),
+        format!(
+            "{retired}
+{}
+",
+            rollout_line(Some(3), turn_completed("turn-1"))
+        )
+        .as_str(),
+    );
+
+    let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
+        home.path().abs(),
+    ))
+    .await
+    .expect("open thread history db");
+    // Simulate a revision-3 index that projected the record as a now-removed item type.
+    sqlx::query(
+        "UPDATE thread_history_projection_state SET external_input_version = 3 WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json) VALUES (?, 'turn-1', 'old-id', 2, 0, '{\"type\":\"legacyInterAgentMessage\",\"id\":\"old-id\"}')",
+    )
+    .bind(thread_id.to_string())
+    .execute(&pool)
+    .await
+    .expect("insert stale legacy row");
+    sqlx::query("UPDATE thread_turns SET status = 'sentinel' WHERE thread_id = ?")
+        .bind(thread_id.to_string())
+        .execute(&pool)
+        .await
+        .expect("mark projected turn");
+
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("rebuild rollout containing a retired record");
+
+    let stale_rows = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM thread_items WHERE thread_id = ? AND item_id = 'old-id'",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("count stale rows");
+    assert_eq!(stale_rows, 0);
+    let status =
+        sqlx::query_scalar::<_, String>("SELECT status FROM thread_turns WHERE thread_id = ?")
+            .bind(thread_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("read projected turn");
+    assert_eq!(status, "completed");
+    assert_eq!(projection_state(&pool, thread_id).await.1, 4);
+}
+
+const CRASH_RESIDUE: &str = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+async fn crash_residue_projection_fixture() -> (
+    TempDir,
+    LocalThreadStore,
+    ThreadId,
+    std::path::PathBuf,
+    sqlx::SqlitePool,
+    (i64, i64),
+) {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::default();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist session metadata");
+    let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
+        home.path().abs(),
+    ))
+    .await
+    .expect("open thread history db");
+    let before = projection_state(&pool, thread_id).await;
+    let rollout_path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    (home, store, thread_id, rollout_path, pool, before)
+}
+
+/// One committed external input and its paired response item, as the live writer persists them.
+fn external_input_pair(thread_id: ThreadId, turn_id: &str) -> [RolloutItem; 2] {
+    use codex_protocol::external_input::Commit;
+    use codex_protocol::external_input::Delivery;
+    use codex_protocol::external_input::Envelope;
+    use codex_protocol::external_input::Message;
+    use codex_protocol::external_input::Receipt;
+    use codex_protocol::external_input::Source;
+    use codex_protocol::external_input::SourceKind;
+    use codex_protocol::external_input_record::Fact;
+    use codex_protocol::external_input_record::Record;
+
+    let mut envelope = Envelope {
+        view: None,
+        version: 1,
+        owner_id: "owner".into(),
+        thread_id: thread_id.to_string(),
+        runtime_generation: 1,
+        message: Message {
+            images: None,
+            id: "message".into(),
+            source: Source {
+                kind: SourceKind::Agent,
+                id: "requester".into(),
+            },
+            event_type: "ASK".into(),
+            delivery: Delivery::AfterTurn,
+            text: "pending external input".into(),
+        },
+        semantic_sha256: String::new(),
+    };
+    envelope.semantic_sha256 = envelope.digest();
+    let commit = Commit {
+        receipt: Receipt::new(&envelope, turn_id.into(), 1).expect("receipt"),
+        envelope,
+    };
+    let response = commit.envelope.response_item().expect("response item");
+    [
+        RolloutItem::ExternalInput(Record {
+            version: 1,
+            owner_id: "owner".into(),
+            thread_id: thread_id.to_string(),
+            fact: Fact::Commit {
+                commit: Box::new(commit),
+            },
+        }),
+        RolloutItem::ResponseItem(response.into()),
+    ]
+}
+
+#[tokio::test]
+async fn crash_residue_line_is_skipped_and_later_history_projects() {
+    let (_home, store, thread_id, rollout_path, pool, before) =
+        crash_residue_projection_fixture().await;
+    let suffix = format!(
+        "{}\n{CRASH_RESIDUE}\n{}\n",
+        rollout_line(Some(1), turn_started("turn-1")),
+        rollout_line(Some(2), turn_completed("turn-1")),
+    );
+    append_suffix(rollout_path.as_path(), suffix.as_str());
+
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("skip crash residue line");
+
+    let expected_offset = before.0 + i64::try_from(suffix.len()).expect("suffix byte count");
+    assert_eq!(
+        projection_state(&pool, thread_id).await,
+        (expected_offset, 3)
+    );
+    let status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM thread_turns WHERE thread_id = ? AND turn_id = 'turn-1'",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("read projected turn");
+    assert_eq!(status, "completed");
+}
+
+#[tokio::test]
+async fn crash_residue_tail_without_newline_keeps_checkpoint_until_terminated() {
+    let (_home, store, thread_id, rollout_path, pool, before) =
+        crash_residue_projection_fixture().await;
+    let complete = format!("{}\n", rollout_line(Some(1), turn_started("turn-1")));
+    append_suffix(
+        rollout_path.as_path(),
+        format!("{complete}{CRASH_RESIDUE}").as_str(),
+    );
+
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("project complete prefix before crash residue");
+    let checkpoint = before.0 + i64::try_from(complete.len()).expect("complete byte count");
+    assert_eq!(projection_state(&pool, thread_id).await, (checkpoint, 2));
+
+    // The next writer terminates the residue with a newline before its first record.
+    let after_reboot = format!("\n{}\n", rollout_line(Some(2), turn_completed("turn-1")));
+    append_suffix(rollout_path.as_path(), after_reboot.as_str());
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("skip terminated crash residue");
+    let rollout_len = i64::try_from(fs::metadata(&rollout_path).expect("metadata").len())
+        .expect("rollout length");
+    assert_eq!(projection_state(&pool, thread_id).await, (rollout_len, 3));
+}
+
+#[tokio::test]
+async fn pending_external_input_with_crash_residue_tail_projects_and_rebuilds() {
+    let (_home, store, thread_id, rollout_path, pool, before) =
+        crash_residue_projection_fixture().await;
+    let [commit, response] = external_input_pair(thread_id, "turn-1");
+    let complete = format!(
+        "{}\n{}\n{}\n",
+        rollout_line(Some(1), turn_started("turn-1")),
+        rollout_line(Some(2), commit),
+        rollout_line(Some(3), response),
+    );
+    append_suffix(
+        rollout_path.as_path(),
+        format!("{complete}{CRASH_RESIDUE}").as_str(),
+    );
+
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("external input pair before crash residue projects");
+    let checkpoint = before.0 + i64::try_from(complete.len()).expect("complete byte count");
+    assert_eq!(projection_state(&pool, thread_id).await, (checkpoint, 4));
+
+    // An index rebuild reads the whole file; the unterminated residue is not a partial record.
+    sqlx::query(
+        "UPDATE thread_history_projection_state SET external_input_version = 3 WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .execute(&pool)
+    .await
+    .expect("force rebuild");
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("rebuild with crash residue tail");
+    assert_eq!(projection_state(&pool, thread_id).await, (checkpoint, 4));
+}
+
+#[tokio::test]
+async fn malformed_line_after_pending_external_input_still_fails() {
+    let (_home, store, thread_id, rollout_path, _pool, _before) =
+        crash_residue_projection_fixture().await;
+    let [commit, _response] = external_input_pair(thread_id, "turn-1");
+    append_suffix(
+        rollout_path.as_path(),
+        format!(
+            "{}\n{}\n{{not json}}\n",
+            rollout_line(Some(1), turn_started("turn-1")),
+            rollout_line(Some(2), commit),
+        )
+        .as_str(),
+    );
+
+    let err = super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect_err("malformed line while an external input is pending");
+    assert!(
+        err.to_string()
+            .contains("unreadable history during external input projection"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn torn_record_with_nul_bytes_after_pending_external_input_is_crash_residue() {
+    let (_home, store, thread_id, rollout_path, pool, before) =
+        crash_residue_projection_fixture().await;
+    let [commit, response] = external_input_pair(thread_id, "turn-1");
+    let complete = format!(
+        "{}\n{}\n{{\"timestamp\":\"x\",\0\0\0\n{}\n",
+        rollout_line(Some(1), turn_started("turn-1")),
+        rollout_line(Some(2), commit),
+        rollout_line(Some(3), response),
+    );
+    let torn_tail = "{\"timestamp\":\"x\",\"type\":\0\0\0\0";
+    append_suffix(
+        rollout_path.as_path(),
+        format!("{complete}{torn_tail}").as_str(),
+    );
+
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("torn record is skipped as crash residue");
+    let checkpoint = before.0 + i64::try_from(complete.len()).expect("complete byte count");
+    assert_eq!(projection_state(&pool, thread_id).await, (checkpoint, 4));
+
+    // An index rebuild reads the whole file; the unterminated torn tail is not a partial record.
+    sqlx::query(
+        "UPDATE thread_history_projection_state SET external_input_version = 3 WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .execute(&pool)
+    .await
+    .expect("force rebuild");
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("rebuild with torn crash residue tail");
+    assert_eq!(projection_state(&pool, thread_id).await, (checkpoint, 4));
+}
+
+/// Rollouts written by a newer native (0.162+) persist the `partial_answer` message phase; this
+/// build must project them so it stays a valid rollback target.
+#[tokio::test]
+async fn partial_answer_phase_projects_and_is_not_the_final_answer() {
+    let (_home, store, thread_id, rollout_path, pool, before) =
+        crash_residue_projection_fixture().await;
+    let partial_response = RolloutItem::ResponseItem(
+        ResponseItem::Message {
+            id: None,
+            role: "assistant".to_string(),
+            content: vec![ContentItem::OutputText {
+                text: "partial".to_string(),
+                annotations: None,
+                logprobs: None,
+            }],
+            phase: Some(MessagePhase::PartialAnswer),
+            encrypted_content: None,
+            status: None,
+            internal_chat_message_metadata_passthrough: None,
+        }
+        .into(),
+    );
+    let suffix = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        rollout_line(Some(1), turn_started("turn-1")),
+        rollout_line(Some(2), partial_response),
+        rollout_line(
+            Some(3),
+            completed_item(
+                thread_id,
+                "turn-1",
+                agent_message("partial-1", MessagePhase::PartialAnswer),
+            ),
+        ),
+        rollout_line(
+            Some(4),
+            completed_item(
+                thread_id,
+                "turn-1",
+                agent_message("final-1", MessagePhase::FinalAnswer),
+            ),
+        ),
+        rollout_line(Some(5), turn_completed("turn-1")),
+    );
+    assert_eq!(suffix.matches("\"phase\":\"partial_answer\"").count(), 2);
+    append_suffix(rollout_path.as_path(), suffix.as_str());
+
+    super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        .await
+        .expect("project partial answer phase");
+
+    let expected_offset = before.0 + i64::try_from(suffix.len()).expect("suffix byte count");
+    assert_eq!(
+        projection_state(&pool, thread_id).await,
+        (expected_offset, 6)
+    );
+    let (status, final_agent_item_id) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT status, final_agent_item_id FROM thread_turns WHERE thread_id = ? AND turn_id = 'turn-1'",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("read projected turn");
+    assert_eq!(
+        (status.as_str(), final_agent_item_id.as_deref()),
+        ("completed", Some("final-1"))
+    );
+    let partial_json = sqlx::query_scalar::<_, String>(
+        "SELECT item_json FROM thread_items WHERE thread_id = ? AND item_id = 'partial-1'",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("read projected partial answer item");
+    assert!(partial_json.contains("partial_answer"), "{partial_json}");
+}
+
+#[tokio::test]
+async fn external_pair_crossing_step_batch_boundary_resumes_from_complete_pair() {
+    assert_external_pair_batch_boundary(/*byte_boundary*/ false).await;
+}
+
+#[tokio::test]
+async fn external_pair_crossing_byte_batch_boundary_resumes_from_complete_pair() {
+    assert_external_pair_batch_boundary(/*byte_boundary*/ true).await;
+}
+
+async fn assert_external_pair_batch_boundary(byte_boundary: bool) {
+    let (_home, store, thread_id, path, pool, before) = crash_residue_projection_fixture().await;
+    let [commit, response] = external_input_pair(thread_id, "turn-1");
+    let prefix_steps = if byte_boundary {
+        1
+    } else {
+        super::BATCH_STEPS - 1
+    };
+    let mut suffix = String::new();
+    for ordinal in 1..=prefix_steps {
+        suffix.push_str(&format!(
+            "{}\n",
+            rollout_line(
+                Some(ordinal as u64),
+                turn_started(&format!("turn-{ordinal}"))
+            )
+        ));
+    }
+    let commit_ordinal = prefix_steps as u64 + 1;
+    let commit_line = format!("{}\n", rollout_line(Some(commit_ordinal), commit));
+    if byte_boundary {
+        // Complete blank padding puts the commit's end exactly at the byte threshold.
+        // The prefix alone is below it, so a naive batcher would checkpoint half a pair.
+        let padding = super::BATCH_SOURCE_BYTES as usize - suffix.len() - commit_line.len();
+        suffix.push_str(&" ".repeat(padding - 1));
+        suffix.push('\n');
+    }
+    suffix.push_str(&commit_line);
+    let commit_end = before.0 as u64 + suffix.len() as u64;
+    suffix.push_str(&format!(
+        "{}\n",
+        rollout_line(Some(commit_ordinal + 1), response)
+    ));
+    let response_end = before.0 as u64 + suffix.len() as u64;
+    suffix.push_str(&format!(
+        "{}\n",
+        rollout_line(Some(commit_ordinal + 2), turn_completed("turn-1"))
+    ));
+    append_suffix(&path, &suffix);
+
+    let cancelled = Cell::new(false);
+    let mut batches = Vec::new();
+    let error = super::read_projection_batches(
+        &super::ProjectionRollout {
+            path: path.clone(),
+            reads: Default::default(),
+        },
+        before.0 as u64,
+        before.1 as u64,
+        thread_id,
+        /*subagent_history_start_ordinal*/ None,
+        || cancelled.get(),
+        |steps, offset| {
+            batches.push((steps, offset));
+            cancelled.set(true);
+            Ok(())
+        },
+    )
+    .expect_err("cancel after the first emitted batch");
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(batches.len(), 1);
+    let (steps, checkpoint) = batches.pop().expect("first batch");
+    assert_ne!(checkpoint, commit_end, "never publish the commit alone");
+    assert_eq!(checkpoint, response_end);
+    let external_items = steps
+        .iter()
+        .filter_map(|step| match step {
+            super::RolloutProjectionStep::Line(line) => Some(&line.changes.changed_items),
+            super::RolloutProjectionStep::SkippedOrdinalRange { .. } => None,
+        })
+        .flatten()
+        .filter(|change| {
+            matches!(
+                change.item.payload,
+                ThreadItemPayload::FunctionCallOutput { .. }
+            )
+        })
+        .count();
+    assert_eq!(external_items, 1, "the pair projects before its checkpoint");
+    super::super::thread_history::apply_projection(
+        &store,
+        thread_id,
+        before.0 as u64,
+        checkpoint,
+        0,
+        steps,
+    )
+    .await
+    .expect("commit the complete first batch");
+    // A fresh validator starts at the committed offset, not between the pair's records.
+    for _ in 0..2 {
+        super::materialize_to_sqlite(&store, thread_id, &path)
+            .await
+            .expect("resume without replaying the external item");
+    }
+    let outputs: Vec<String> = sqlx::query_scalar(
+        "SELECT item_json FROM thread_items WHERE thread_id = ? AND json_extract(item_json, '$.type') = 'functionCallOutput'",
+    ).bind(thread_id.to_string()).fetch_all(&pool).await.expect("external output rows");
+    assert_eq!(outputs.len(), 1);
+    let expected = external_input_pair(thread_id, "turn-1");
+    let RolloutItem::ResponseItem(response) = &expected[1] else {
+        unreachable!()
+    };
+    let ResponseItem::FunctionCallOutput { output, .. } = &response.item else {
+        unreachable!()
+    };
+    let projected: serde_json::Value = serde_json::from_str(&outputs[0]).expect("projected item");
+    assert_eq!(projected["output"], serde_json::json!(output.body));
+    assert_eq!(
+        projection_state(&pool, thread_id).await,
+        (
+            fs::metadata(&path).expect("rollout length").len() as i64,
+            commit_ordinal as i64 + 3
+        )
+    );
+}
+
+#[tokio::test]
+async fn cancelled_multibatch_rebuild_rolls_back_rows_version_and_checkpoint() {
+    let (_home, mut store, thread_id, path, original_pool, _) =
+        crash_residue_projection_fixture().await;
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(1), turn_started("old-turn"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("seed old index");
+    sqlx::query(
+        "UPDATE thread_history_projection_state SET external_input_version = 3 WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .execute(&original_pool)
+    .await
+    .expect("force revision-3 rebuild");
+    sqlx::query("UPDATE thread_turns SET status = 'old-index-sentinel' WHERE thread_id = ?")
+        .bind(thread_id.to_string())
+        .execute(&original_pool)
+        .await
+        .expect("mark old rows");
+    sqlx::query(
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json) VALUES (?, 'old-turn', 'old-index-item', 1, 0, '{\"type\":\"legacyInterAgentMessage\",\"id\":\"old-index-item\"}')",
+    )
+    .bind(thread_id.to_string())
+    .execute(&original_pool)
+    .await
+    .expect("seed a legacy item that a successful rebuild must remove");
+    let before = projection_state(&original_pool, thread_id).await;
+    let old_turns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT turn_id, status FROM thread_turns WHERE thread_id = ? ORDER BY turn_id",
+    )
+    .bind(thread_id.to_string())
+    .fetch_all(&original_pool)
+    .await
+    .expect("old turns");
+    let old_items: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT item_id, item_json, rollout_ordinal FROM thread_items WHERE thread_id = ? ORDER BY item_id",
+    ).bind(thread_id.to_string()).fetch_all(&original_pool).await.expect("old items");
+    let mut suffix = String::new();
+    for ordinal in 2..=600 {
+        suffix.push_str(&format!(
+            "{}\n",
+            rollout_line(Some(ordinal), turn_started(&format!("new-{ordinal}")))
+        ));
+    }
+    append_suffix(&path, &suffix);
+
+    // Retain the production SQLite shim and reserve every connection but one so the
+    // update hook observes the actual async materializer deterministically.
+    let pool = original_pool.clone();
+    let mut reserved_connections = Vec::new();
+    for _ in 1..pool.options().get_max_connections() {
+        reserved_connections.push(pool.acquire().await.expect("reserve unused connection"));
+    }
+    store.thread_history_db = Arc::new(tokio::sync::OnceCell::new_with(Some(pool.clone())));
+    let (reached, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mut reached = Some(reached);
+    let mut inserts = 0;
+    let mut connection = pool.acquire().await.expect("hook connection");
+    connection
+        .lock_handle()
+        .await
+        .expect("SQLite handle")
+        .set_update_hook(move |update| {
+            if update.table == "thread_turns"
+                && update.operation == sqlx::sqlite::SqliteOperation::Insert
+            {
+                inserts += 1;
+                if inserts == 300 {
+                    if let Some(reached) = reached.take() {
+                        let _ = reached.send(());
+                    }
+                    // Bound the blocking worker even if a test assertion fails before release.
+                    let _ = resume.recv_timeout(Duration::from_secs(20));
+                }
+            }
+        });
+    drop(connection);
+    let store = Arc::new(store);
+    let worker_store = Arc::clone(&store);
+    let worker_path = path.clone();
+    let worker = tokio::spawn(async move {
+        super::materialize_to_sqlite(&worker_store, thread_id, &worker_path).await
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(15), waiting).await;
+    // Abort while SQLite is in the replacement transaction, beyond the first batch's
+    // 256 records. Dropping the future must roll back the deletion and all inserted rows.
+    worker.abort();
+    let cancelled = worker.await.expect_err("materializer task was cancelled");
+    let _ = release.send(());
+    assert!(cancelled.is_cancelled());
+    reached
+        .expect("rebuild reached the second batch")
+        .expect("SQLite hook fired");
+    // Acquiring the same single connection waits for SQLx transaction-drop rollback.
+    let mut connection = tokio::time::timeout(Duration::from_secs(15), pool.acquire())
+        .await
+        .expect("cancelled transaction releases connection")
+        .expect("history connection");
+    connection
+        .lock_handle()
+        .await
+        .expect("SQLite handle")
+        .remove_update_hook();
+    drop(connection);
+    assert_eq!(projection_state(&pool, thread_id).await, before);
+    let version: i64 = sqlx::query_scalar(
+        "SELECT external_input_version FROM thread_history_projection_state WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("old version");
+    assert_eq!(version, 3);
+    let turns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT turn_id, status FROM thread_turns WHERE thread_id = ? ORDER BY turn_id",
+    )
+    .bind(thread_id.to_string())
+    .fetch_all(&pool)
+    .await
+    .expect("turns after cancel");
+    let items: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT item_id, item_json, rollout_ordinal FROM thread_items WHERE thread_id = ? ORDER BY item_id",
+    ).bind(thread_id.to_string()).fetch_all(&pool).await.expect("items after cancel");
+    assert_eq!((turns, items), (old_turns, old_items));
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("retry complete migration");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?")
+        .bind(thread_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("rebuilt turns");
+    assert_eq!(count, 600);
+    let stale_items: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_items WHERE thread_id = ? AND item_id = 'old-index-item'",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("stale item after successful retry");
+    assert_eq!(stale_items, 0);
+    let version: i64 = sqlx::query_scalar(
+        "SELECT external_input_version FROM thread_history_projection_state WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("new version");
+    assert_eq!(version, 4);
+    assert_eq!(
+        projection_state(&pool, thread_id).await,
+        (
+            fs::metadata(&path).expect("rollout length").len() as i64,
+            601
+        )
+    );
+}
+
+#[tokio::test]
+async fn shortened_projected_rollout_fails_without_replacing_index() {
+    for version in [3_i64, 4] {
+        let (_home, store, thread_id, path, pool, _) = crash_residue_projection_fixture().await;
+        append_suffix(
+            &path,
+            &format!("{}\n", rollout_line(Some(1), turn_started("retained"))),
+        );
+        super::materialize_to_sqlite(&store, thread_id, &path)
+            .await
+            .expect("seed index");
+        sqlx::query("UPDATE thread_history_projection_state SET external_input_version = ? WHERE thread_id = ?")
+            .bind(version).bind(thread_id.to_string()).execute(&pool).await.expect("select projection revision");
+        sqlx::query("UPDATE thread_turns SET status = 'unchanged-sentinel' WHERE thread_id = ?")
+            .bind(thread_id.to_string())
+            .execute(&pool)
+            .await
+            .expect("mark old index");
+        let before = projection_state(&pool, thread_id).await;
+        let original = fs::read_to_string(&path).expect("durable rollout");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(original.lines().next().expect("metadata line"))
+                .expect("metadata JSON");
+        // Keep metadata valid and the file newline-terminated, but remove a projected record.
+        // Neither migration nor ordinary catch-up may reinterpret that as an empty suffix.
+        meta["ordinal"] = serde_json::json!(0);
+        fs::write(&path, format!("{meta}\n")).expect("shorten durable history");
+        assert!(fs::metadata(&path).expect("length").len() < before.0 as u64);
+        let error = super::materialize_to_sqlite(&store, thread_id, &path)
+            .await
+            .expect_err("shortened projected prefix must fail closed");
+        assert!(
+            error.to_string().contains("durable rollout shrank"),
+            "{error}"
+        );
+        assert_eq!(projection_state(&pool, thread_id).await, before);
+        let actual_version: i64 = sqlx::query_scalar("SELECT external_input_version FROM thread_history_projection_state WHERE thread_id = ?")
+            .bind(thread_id.to_string()).fetch_one(&pool).await.expect("retained revision");
+        assert_eq!(actual_version, version);
+        let turns: Vec<(String, String)> =
+            sqlx::query_as("SELECT turn_id, status FROM thread_turns WHERE thread_id = ?")
+                .bind(thread_id.to_string())
+                .fetch_all(&pool)
+                .await
+                .expect("retained rows");
+        assert_eq!(
+            turns,
+            vec![("retained".to_string(), "unchanged-sentinel".to_string())]
+        );
+    }
 }

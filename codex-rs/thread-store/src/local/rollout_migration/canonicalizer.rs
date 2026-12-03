@@ -292,6 +292,7 @@ impl LegacyRolloutCanonicalizer {
             | RolloutItem::TurnContext(_)
             | RolloutItem::DynamicToolsUpdated { .. }
             | RolloutItem::TokenUsageRecord(_)
+            | RolloutItem::ExternalInput(_)
             | RolloutItem::RealtimeItem(_)
             | RolloutItem::RetainedContext(_)
             | RolloutItem::SecurityRiskScore(_)
@@ -468,8 +469,10 @@ impl LegacyRolloutCanonicalizer {
         timestamp: &str,
         item: RolloutItem,
     ) -> ThreadStoreResult<()> {
-        let item = match codex_rollout::persisted_rollout_item(&item, ThreadHistoryMode::Paginated)
-        {
+        let item = match codex_rollout::persisted_rollout_item_for_write(
+            &item,
+            ThreadHistoryMode::Paginated,
+        ) {
             Some(Cow::Borrowed(_)) => item,
             Some(Cow::Owned(item)) => item,
             None => return Ok(()),

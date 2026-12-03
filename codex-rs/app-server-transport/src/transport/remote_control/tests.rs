@@ -1901,6 +1901,21 @@ async fn remote_control_http_mode_enrolls_before_connecting() {
                 result: Box::new(
                     codex_app_server_protocol::ClientResponsePayload::Initialize(
                         codex_app_server_protocol::InitializeResponse {
+                            full_text_item_terminal: true,
+                            external_input_version: None,
+                            external_input_versions: None,
+                            external_input_images_v1: None,
+                            presentation_version: None,
+                            external_input_deliveries: None,
+                            external_input_control_version: None,
+                            external_input_turn_notice: None,
+                            external_input_stop_answer: None,
+                            external_input_ordered_batch: None,
+                            maintenance_admission_version: None,
+                            maintenance_interrupt_version: None,
+                            owner_input_batch: None,
+                            owner_input_carries: None,
+                            tool_gate_version: None,
                             user_agent: "codex-test-agent".to_string(),
                             codex_home: codex_home.path().abs(),
                             platform_family: "test-family".to_string(),
@@ -1921,6 +1936,7 @@ async fn remote_control_http_mode_enrolls_before_connecting() {
             "message": {
                 "id": 11,
                 "result": {
+                    "fullTextItemTerminal": true,
                     "userAgent": "codex-test-agent",
                     "codexHome": codex_home.path(),
                     "platformFamily": "test-family",

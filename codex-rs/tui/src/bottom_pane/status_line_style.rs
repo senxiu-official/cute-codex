@@ -3,6 +3,7 @@
 use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::style::Styled;
+use ratatui::text::Line;
 use ratatui::text::Span;
 
 use super::status_line_setup::StatusLineItem;
@@ -51,16 +52,31 @@ pub(crate) enum StatusLineAccent {
 impl StatusLineAccent {
     fn for_item(item: StatusLineItem) -> Self {
         match item {
+            StatusLineItem::CutexWelcomeIndentation
+            | StatusLineItem::CutexSpace2
+            | StatusLineItem::CutexSpace4
+            | StatusLineItem::CutexSpace6
+            | StatusLineItem::CutexSpace8
+            | StatusLineItem::CutexSpace10
+            | StatusLineItem::CutexNewline
+            | StatusLineItem::Notification
+            | StatusLineItem::CutexAgentName
+            | StatusLineItem::CutexAlignedProfile
+            | StatusLineItem::CustomProfile
+            | StatusLineItem::CustomBonVoyage => Self::Metadata,
             StatusLineItem::ModelName
             | StatusLineItem::ModelWithReasoning
             | StatusLineItem::Provider
             | StatusLineItem::Reasoning => Self::Model,
-            StatusLineItem::CurrentDir | StatusLineItem::ProjectRoot => Self::Path,
+            StatusLineItem::CurrentDir
+            | StatusLineItem::CutexWorkdir
+            | StatusLineItem::ProjectRoot => Self::Path,
             StatusLineItem::GitBranch
             | StatusLineItem::PullRequestNumber
             | StatusLineItem::BranchChanges => Self::Branch,
             StatusLineItem::Status => Self::State,
             StatusLineItem::ContextRemaining
+            | StatusLineItem::CutexContextRemaining
             | StatusLineItem::ContextUsed
             | StatusLineItem::ContextWindowSize
             | StatusLineItem::UsedTokens
@@ -68,8 +84,18 @@ impl StatusLineAccent {
             | StatusLineItem::TotalOutputTokens
             | StatusLineItem::ThreadCredits
             | StatusLineItem::EstimatedThreadCost => Self::Usage,
-            StatusLineItem::FiveHourLimit | StatusLineItem::WeeklyLimit => Self::Limit,
+            StatusLineItem::FiveHourLimit
+            | StatusLineItem::WeeklyLimit
+            | StatusLineItem::CutexFiveHourLimit
+            | StatusLineItem::CutexWeeklyLimit
+            | StatusLineItem::CutexSimpleWeeklyLimit
+            | StatusLineItem::CutexSimpleFiveHourLimit
+            | StatusLineItem::CutexCustomizedLimit
+            | StatusLineItem::CutexCustomizedLimitBar
+            | StatusLineItem::CutexFableLimitBar
+            | StatusLineItem::CutexFableLimit => Self::Limit,
             StatusLineItem::CodexVersion
+            | StatusLineItem::CutexVersion
             | StatusLineItem::Hostname
             | StatusLineItem::SessionId
             | StatusLineItem::Profile => Self::Metadata,
@@ -127,6 +153,34 @@ where
     )
 }
 
+/// Apply the session-specific Cutex style without sharing mutable state across threads.
+pub(crate) fn status_line_with_notification_style(
+    segments: Vec<(StatusLineItem, String)>,
+    use_theme_colors: bool,
+    notification_style: Option<Style>,
+    thread_id: Option<ThreadId>,
+) -> Option<Line<'static>> {
+    let position = segments
+        .iter()
+        .position(|(item, _)| *item == StatusLineItem::Notification);
+    let ids: Vec<_> = segments.iter().map(|(id, _)| *id).collect();
+    let mut line = status_line_from_segments(
+        segments,
+        use_theme_colors,
+        thread_id,
+        /*pull_request_url*/ None,
+    )?
+    .line;
+    if let (Some(position), Some(style)) = (position, notification_style) {
+        line.spans[position * 2].style = style;
+    }
+    for (index, id) in ids.into_iter().enumerate() {
+        line.spans[index * 2].style =
+            crate::cutex_status_presentation::style(id, line.spans[index * 2].style);
+    }
+    Some(line)
+}
+
 fn status_line_from_segments_with_resolver<I, F>(
     segments: I,
     use_theme_colors: bool,
@@ -139,13 +193,20 @@ where
     F: Fn(StatusLineAccent) -> Option<Style>,
 {
     let mut line = HyperlinkLine::default();
+    let mut previous_spacing = false;
     for (item, mut text) in segments {
         // Paragraph skips control characters, so they must not enter this single row's link offsets.
         text.retain(|ch| !ch.is_control());
+        let spacing = super::status_line_layout::is_spacing(item);
         if !line.line.spans.is_empty() {
-            line.line
-                .push_span(STATUS_LINE_SEPARATOR.set_style(secondary_text_style()));
+            // Keep the one separator span per boundary invariant used by styling/animation.
+            line.line.push_span(if spacing || previous_spacing {
+                Span::raw("")
+            } else {
+                STATUS_LINE_SEPARATOR.set_style(secondary_text_style())
+            });
         }
+        previous_spacing = spacing;
         let style = if use_theme_colors
             && matches!(
                 item,
@@ -175,6 +236,7 @@ where
         } else {
             style
         };
+        let style = crate::custom_status_items::style(item).unwrap_or(style);
         if item == StatusLineItem::PullRequestNumber {
             line.push_span(Span::styled(text, style.underlined()), pull_request_url);
         } else {
@@ -183,6 +245,30 @@ where
     }
 
     (!line.line.spans.is_empty()).then_some(line)
+}
+
+/// Fork rows are decorated after styling, which can change span widths; place the pull request
+/// link on the rendered pull request text rather than on its pre-decoration column offsets.
+pub(crate) fn link_pull_request(
+    line: Line<'static>,
+    pull_request_text: Option<&str>,
+    pull_request_url: Option<&str>,
+) -> HyperlinkLine {
+    let mut out = HyperlinkLine::default();
+    out.line.style = line.style;
+    out.line.alignment = line.alignment;
+    let mut linked = false;
+    for span in line.spans {
+        let destination =
+            if !linked && pull_request_text.is_some_and(|text| span.content.as_ref() == text) {
+                linked = true;
+                pull_request_url
+            } else {
+                None
+            };
+        out.push_span(span, destination);
+    }
+    out
 }
 
 fn soften_status_line_style(mut style: Style) -> Style {

@@ -34,9 +34,12 @@ use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::time::Duration;
 
+mod auth_file_api_key;
 mod capabilities;
 mod gateway_oauth;
 mod oauth_session;
+pub use auth_file_api_key::AuthFileApiKeyReader;
+pub use auth_file_api_key::set_auth_file_api_key_reader;
 pub use capabilities::ModelProviderCapabilities;
 pub use capabilities::RemoteCompactionSupport;
 pub use gateway_oauth::GatewayOAuthConfig;
@@ -524,12 +527,21 @@ other non-default provider fields are not supported"
     /// If `env_key` is Some, returns the API key for this provider if present
     /// (and non-empty) in the environment. If `env_key` is required but
     /// cannot be found, returns an error.
+    ///
+    /// Cutex fork: a provider that does not use OpenAI auth falls back to the
+    /// `OPENAI_API_KEY` of the launch-selected `--auth-file` when its env var is
+    /// missing or empty.
     pub fn api_key(&self) -> CodexResult<Option<String>> {
         match &self.env_key {
             Some(env_key) => {
                 let api_key = std::env::var(env_key)
                     .ok()
                     .filter(|v| !v.trim().is_empty())
+                    .or_else(|| {
+                        (!self.requires_openai_auth)
+                            .then(auth_file_api_key::auth_file_api_key)
+                            .flatten()
+                    })
                     .ok_or_else(|| {
                         CodexErr::EnvVar(EnvVarError {
                             var: env_key.clone(),

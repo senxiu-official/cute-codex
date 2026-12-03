@@ -663,6 +663,87 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadGoalClearResponse,
     },
+    #[experimental("thread/presentation/append")]
+    ThreadPresentationAppend => "thread/presentation/append" {
+        params: v2::PresentationAppendParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::PresentationResponse,
+    },
+    #[experimental("thread/presentation/status")]
+    ThreadPresentationStatus => "thread/presentation/status" {
+        params: v2::PresentationStatusParams,
+        serialization: thread_id(params.thread_id),
+        manual_payload_conversion: manual,
+        response: v2::PresentationResponse,
+    },
+    #[experimental("thread/externalInput/submit")]
+    ThreadExternalInputSubmit => "thread/externalInput/submit" {
+        params: v2::ExternalInputSubmitParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputResponse,
+    },
+    #[experimental("thread/externalInput/maintenanceGate")]
+    ThreadExternalInputMaintenanceGate => "thread/externalInput/maintenanceGate" {
+        params: v2::ExternalInputMaintenanceGateParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputMaintenanceGateResponse,
+    },
+    #[experimental("thread/externalInput/maintenanceInterrupt")]
+    ThreadExternalInputMaintenanceInterrupt => "thread/externalInput/maintenanceInterrupt" {
+        params: v2::ExternalInputMaintenanceInterruptParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputMaintenanceInterruptResponse,
+    },
+    #[experimental("thread/externalInput/submitBatch")]
+    ThreadExternalInputSubmitBatch => "thread/externalInput/submitBatch" {
+        params: v2::ExternalInputSubmitBatchParams,
+        serialization: thread_id(params.thread_id),
+        manual_payload_conversion: manual,
+        response: v2::ExternalInputResponse,
+    },
+    #[experimental("thread/externalInput/batchCapacity")]
+    ThreadExternalInputBatchCapacity => "thread/externalInput/batchCapacity" {
+        params: v2::ExternalInputBatchCapacityParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputBatchCapacityResponse,
+    },
+    #[experimental("thread/externalInput/status")]
+    ThreadExternalInputStatus => "thread/externalInput/status" {
+        params: v2::ExternalInputStatusParams,
+        serialization: thread_id(params.thread_id),
+        manual_payload_conversion: manual,
+        response: v2::ExternalInputResponse,
+    },
+    #[experimental("thread/externalInput/retry")]
+    ThreadExternalInputRetry => "thread/externalInput/retry" {
+        params: v2::ExternalInputRetryParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputRetryResponse,
+    },
+    #[experimental("thread/externalInput/resume")]
+    ThreadExternalInputResume => "thread/externalInput/resume" {
+        params: v2::ExternalInputResumeParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputResumeResponse,
+    },
+    #[experimental("thread/externalInput/interrupt")]
+    ThreadExternalInputInterrupt => "thread/externalInput/interrupt" {
+        params: v2::ExternalInputInterruptParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputInterruptResponse,
+    },
+    #[experimental("thread/externalInput/turnNotice")]
+    ThreadExternalInputTurnNotice => "thread/externalInput/turnNotice" {
+        params: v2::ExternalInputTurnNoticeParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ExternalInputTurnNoticeResponse,
+    },
+    #[experimental("thread/toolGate/set")]
+    ThreadToolGateSet => "thread/toolGate/set" {
+        params: v2::ToolGateSetParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ToolGateSetResponse,
+    },
     #[experimental("thread/queue/add")]
     ThreadQueueAdd => "thread/queue/add" {
         params: v2::ThreadQueueAddParams,
@@ -2096,6 +2177,10 @@ server_notification_definitions! {
     ThreadPredictionUpdated => "thread/prediction/updated" (v2::ThreadPredictionUpdatedNotification),
     ThreadGoalCleared => "thread/goal/cleared" (v2::ThreadGoalClearedNotification),
     #[experimental("thread/queue/changed")]
+    ThreadPresentationAppended => "thread/presentation/appended" (v2::PresentationAppendedNotification),
+    ThreadExternalInputStatusChanged => "thread/externalInput/statusChanged" (v2::ExternalInputStatusChangedNotification),
+    #[experimental("thread/toolGate/changed")]
+    ThreadToolGateChanged => "thread/toolGate/changed" (v2::ToolGateChangedNotification),
     ThreadQueueChanged => "thread/queue/changed" (v2::ThreadQueueChangedNotification),
     #[experimental("project/changed")]
     ProjectChanged => "project/changed" (v2::ProjectChangedNotification),

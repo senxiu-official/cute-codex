@@ -112,7 +112,7 @@ pub(in crate::local) async fn list_turns(
     .await?;
     validate_page_size(params.page_size)?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
+    let mut lineage = LineageWalk::for_indexed_history_page(store, params.thread_id);
     let page = page_turn_rows(
         pool,
         params.thread_id,
@@ -187,7 +187,7 @@ pub(in crate::local) async fn list_items(
     }
     validate_page_size(params.page_size)?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
+    let mut lineage = LineageWalk::for_indexed_history_page(store, params.thread_id);
     let page = page_item_rows(pool, &mut lineage, &params).await?;
 
     Ok(ItemPage {

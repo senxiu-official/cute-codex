@@ -465,6 +465,7 @@ async fn record_initial_history_resumed_bare_turn_context_does_not_hydrate_previ
     let previous_model = "previous-rollout-model";
     let previous_context_item = TurnContextItem {
         turn_id: Some(turn_context.sub_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
@@ -510,6 +511,7 @@ async fn record_initial_history_resumed_hydrates_previous_turn_settings_from_lif
     let previous_model = "previous-rollout-model";
     let mut previous_context_item = TurnContextItem {
         turn_id: Some(turn_context.sub_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
@@ -2166,6 +2168,7 @@ async fn record_initial_history_resumed_turn_context_after_compaction_reestablis
     let previous_model = "previous-rollout-model";
     let previous_context_item = TurnContextItem {
         turn_id: Some(turn_context.sub_id.clone()),
+        owner_input_batch: None,
         root_turn_id: Some("root-turn".to_string()),
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
@@ -2263,6 +2266,7 @@ async fn record_initial_history_resumed_turn_context_after_compaction_reestablis
             .expect("serialize seeded reference context item"),
         serde_json::to_value(Some(TurnContextItem {
             turn_id: Some(turn_context.sub_id.clone()),
+            owner_input_batch: None,
             root_turn_id: Some("root-turn".to_string()),
             direct_only_tool_namespaces: None,
             disabled_plugin_ids: None,
@@ -2292,6 +2296,7 @@ async fn record_initial_history_resumed_aborted_turn_without_id_clears_active_tu
     let previous_model = "previous-rollout-model";
     let previous_context_item = TurnContextItem {
         turn_id: Some(turn_context.sub_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
@@ -2434,6 +2439,7 @@ async fn record_initial_history_resumed_unmatched_abort_preserves_active_turn_fo
     let unmatched_abort_turn_id = "other-turn".to_string();
     let current_context_item = TurnContextItem {
         turn_id: Some(current_turn_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
@@ -2568,6 +2574,7 @@ async fn record_initial_history_resumed_trailing_incomplete_turn_compaction_clea
     let previous_model = "previous-rollout-model";
     let previous_context_item = TurnContextItem {
         turn_id: Some(turn_context.sub_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
@@ -2752,6 +2759,7 @@ async fn record_initial_history_resumed_replaced_incomplete_compacted_turn_clear
     let previous_model = "previous-rollout-model";
     let previous_context_item = TurnContextItem {
         turn_id: Some(turn_context.sub_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,

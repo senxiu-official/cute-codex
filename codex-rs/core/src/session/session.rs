@@ -71,6 +71,13 @@ pub(crate) struct AgentOutcomeReporting {
 ///
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
 pub(crate) struct Session {
+    pub(crate) presentation: Mutex<()>,
+    pub(crate) external_input: Mutex<Option<crate::external_input::Runtime>>,
+    pub(crate) maintenance_input: Mutex<()>,
+    pub(crate) maintenance_execution: Arc<super::maintenance_execution::ExecutionFence>,
+    pub(crate) owner_batch_uncertain: Mutex<bool>,
+    /// cutex fork: agent pause at the next tool boundary.
+    pub(crate) tool_gate: crate::tool_gate::ToolGate,
     pub(crate) thread_id: ThreadId,
     pub(crate) item_id_generator: ItemIdGenerator,
     pub(crate) agent_runtime: AgentRuntimeServices,
@@ -1782,6 +1789,7 @@ impl Session {
                     | RolloutItem::InterAgentCommunicationMetadata { .. }
                     | RolloutItem::TurnContext(_)
                     | RolloutItem::WorldState(_)
+                    | RolloutItem::ExternalInput(_)
                     | RolloutItem::RealtimeItem(_)
                     | RolloutItem::TokenUsageRecord(_)
                     | RolloutItem::RetainedContext(_)
@@ -1895,6 +1903,7 @@ impl Session {
             )
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
+            .with_tool_schema_compat(config.tool_schema_compat)
             .with_restored_history(matches!(
                 &initial_history,
                 InitialHistory::Resumed(_) | InitialHistory::Forked(_)
@@ -2021,6 +2030,12 @@ impl Session {
                 agent_status,
                 state: Mutex::new(state),
                 initial_context_publication: Semaphore::new(/*permits*/ 1),
+                external_input: Mutex::new(None),
+                maintenance_input: Mutex::new(()),
+                maintenance_execution: Arc::new(Default::default()),
+                owner_batch_uncertain: Mutex::new(false),
+                tool_gate: crate::tool_gate::ToolGate::register(thread_id, parent_thread_id),
+                presentation: Mutex::new(()),
                 thread_settings_persistence: Semaphore::new(/*permits*/ 1),
                 code_mode_message_tasks: CodeModeMessageTasks::default(),
                 managed_network_proxy_refresh_lock: Semaphore::new(/*permits*/ 1),

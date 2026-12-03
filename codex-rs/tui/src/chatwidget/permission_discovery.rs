@@ -141,6 +141,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn request_permission_profiles(&mut self) {
+        if self.config.model_provider_id == "cute-claude" {
+            self.open_permissions_popup();
+            return;
+        }
         self.bottom_pane.dismiss_view_by_id(VIEW_ID);
         if let Some(discovery) = self.permission_discovery.clone() {
             self.permission_profiles_menu_opened = true;

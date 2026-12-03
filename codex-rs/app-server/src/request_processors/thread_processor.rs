@@ -1275,6 +1275,7 @@ impl ThreadRequestProcessor {
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
             codex_home: self.config.codex_home.to_path_buf(),
+            thread_unload_enabled: self.config.thread_unload_enabled,
             skills_watcher: Arc::clone(&self.skills_watcher),
             turn_cost_worker: self.turn_cost_worker.clone(),
         }
@@ -1408,6 +1409,7 @@ impl ThreadRequestProcessor {
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
             codex_home: self.config.codex_home.to_path_buf(),
+            thread_unload_enabled: self.config.thread_unload_enabled,
             skills_watcher: Arc::clone(&self.skills_watcher),
             turn_cost_worker: self.turn_cost_worker.clone(),
         };
@@ -3434,8 +3436,10 @@ impl ThreadRequestProcessor {
         if include_turns {
             thread.turns = match thread.history_mode {
                 ApiThreadHistoryMode::Paginated => {
-                    self.thread_store
-                        .persist_thread(thread_id, PersistContext::Standard)
+                    // The live thread owns pending metadata. A store-only writer
+                    // flush can leave a newly created thread absent from the index.
+                    loaded_thread
+                        .persist()
                         .await
                         .map_err(|err| thread_read_history_load_error(thread_id, err))?;
                     self.paginated_thread_full_turns(thread_id)
@@ -4915,12 +4919,16 @@ impl ThreadRequestProcessor {
                 let is_running =
                     matches!(existing_thread.agent_status().await, AgentStatus::Running);
 
-                // Parent-owned V2 children must not be rebuilt from public resume overrides.
-                // A recovery turn can already own the core slot before either status changes.
-                if can_accept_direct_input(
-                    existing_thread.multi_agent_version(),
-                    &config_snapshot.session_source,
-                ) && !has_subscribers
+                // Persistent hosts rejoin the resident thread even when reconnect requests
+                // repeat launch overrides. Rebuilding an idle root would discard its child
+                // tree just like subscriber-based unloading. Parent-owned V2 children also
+                // must not be rebuilt from public resume overrides.
+                if self.config.thread_unload_enabled
+                    && can_accept_direct_input(
+                        existing_thread.multi_agent_version(),
+                        &config_snapshot.session_source,
+                    )
+                    && !has_subscribers
                     && matches!(loaded_status, ThreadStatus::Idle)
                     && !is_running
                     && !existing_thread.has_active_turn().await
@@ -4945,8 +4953,8 @@ impl ThreadRequestProcessor {
                     }
                 }
 
-                // Preserve rejoin semantics when another client can still observe
-                // the loaded thread or shutdown did not complete.
+                // Preserve rejoin semantics for persistent hosts, when another client can
+                // still observe the loaded thread, or when shutdown did not complete.
                 tracing::warn!(
                     "thread/resume overrides ignored for loaded thread {}: {}",
                     existing_thread_id,

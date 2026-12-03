@@ -601,6 +601,53 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
     assert_ne!(cached_reuse_key, next_reuse_key);
 }
 
+#[tokio::test]
+async fn model_context_v1_percent_change_invalidates_cached_reviewer() {
+    let mut parent_config = crate::config::test_config().await;
+    parent_config.model_context_settings_v1 = true;
+    parent_config.model_auto_compact_percent = Some(75);
+    let cached_spawn_config = build_guardian_review_session_config(
+        crate::guardian::test_host::build_reviewer_config(&parent_config).expect("reviewer config"),
+        /*live_network_config*/ None,
+        "active-model",
+        /*reasoning_effort*/ None,
+        ReasoningSummaryConfig::default(),
+        /*personality*/ None,
+        ResolvedModelMessages::bundled(),
+        ReviewRetrieval::ConversationHistory,
+    )
+    .expect("cached guardian config");
+    let cached_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
+        &cached_spawn_config,
+        SessionInstructions::default(),
+        /*parent_history_version*/ 0,
+        GuardianContextMode::Legacy,
+    );
+
+    let mut changed_parent_config = parent_config;
+    changed_parent_config.model_auto_compact_percent = Some(80);
+    let next_spawn_config = build_guardian_review_session_config(
+        crate::guardian::test_host::build_reviewer_config(&changed_parent_config)
+            .expect("reviewer config"),
+        /*live_network_config*/ None,
+        "active-model",
+        /*reasoning_effort*/ None,
+        ReasoningSummaryConfig::default(),
+        /*personality*/ None,
+        ResolvedModelMessages::bundled(),
+        ReviewRetrieval::ConversationHistory,
+    )
+    .expect("next guardian config");
+    let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
+        &next_spawn_config,
+        SessionInstructions::default(),
+        /*parent_history_version*/ 0,
+        GuardianContextMode::Legacy,
+    );
+
+    assert_ne!(cached_reuse_key, next_reuse_key);
+}
+
 #[test_case::test_case(
     Some("Use the managed Guardian policy."),
     Some("Configured Guardian template:\n{{ tenant_policy_config }}"),

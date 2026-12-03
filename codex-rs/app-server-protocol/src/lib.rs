@@ -60,6 +60,8 @@ pub(crate) use schemars::JsonSchema;
 #[cfg(test)]
 pub(crate) use ts_rs::TS;
 
+pub use protocol::external_input_projection::ExternalInputProjection;
+
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;

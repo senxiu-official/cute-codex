@@ -831,6 +831,7 @@ async fn remote_compact_v2_charges_retained_images_to_token_budget(
             expected_images.push(match image {
                 ImageReference::Inline { image_url } => image_url.clone(),
                 ImageReference::File { file_id } => file_id.clone(),
+                ImageReference::Saved { .. } => unreachable!("fixture uses inline user images"),
             });
         }
         let retained_images = follow_up

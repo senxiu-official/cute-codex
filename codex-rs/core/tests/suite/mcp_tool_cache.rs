@@ -608,15 +608,48 @@ async fn cached_http_mcp_starts_lazily_for_subagents(
     Ok(())
 }
 
+// Exercise the upstream default with the same first-use and cancellation controls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c5_optional_stdio_first_call_with_shipping_defaults() -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        cached_stdio_first_use_scenario_with_policy(false),
+    )
+    .await
+    .context("C5 default optional MCP first-use scenario timed out")??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c5_optional_stdio_first_call_with_lazy_enabled() -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        cached_stdio_first_use_scenario_with_policy(true),
+    )
+    .await
+    .context("C5 forced-lazy optional MCP first-use scenario timed out")??;
+    Ok(())
+}
+
 pub(super) async fn cached_stdio_first_use_scenario() -> anyhow::Result<Vec<Value>> {
+    cached_stdio_first_use_scenario_with_policy(true).await
+}
+
+// The same cold-cache, eager, required, first-use, catalog-refresh and interrupted
+// startup checks exercise the shipping default and explicit feature enablement.
+async fn cached_stdio_first_use_scenario_with_policy(
+    force_lazy: bool,
+) -> anyhow::Result<Vec<Value>> {
     let responses_server = responses::start_mock_server().await;
     let command = remote_aware_stdio_server_bin()?;
     let environment_id = remote_aware_environment_id();
     let fixture = test_codex()
-        .with_model_info_override("gpt-5.4", |model| model.supports_search_tool = false)
         .with_config(move |config| {
             core_test_support::test_codex::configure_scenario_catalog(config);
             config.update_plan_enabled = true;
+            if force_lazy {
+                config.features.enable(Feature::McpLazyStdioStartup).expect("lazy MCP feature");
+            }
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::Never);
             config
                 .permissions
@@ -648,6 +681,8 @@ pub(super) async fn cached_stdio_first_use_scenario() -> anyhow::Result<Vec<Valu
                 .set(servers)
                 .expect("test MCP server configuration");
         })
+        // Apply this after the scenario catalog reset so tools stay inline.
+        .with_model_info_override("gpt-5.4", |model| model.supports_search_tool = false)
         .build_with_auto_env(&responses_server)
         .await?;
     let fs = fixture.fs();

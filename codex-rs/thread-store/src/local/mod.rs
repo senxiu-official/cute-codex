@@ -10,6 +10,8 @@ mod move_thread_to_section;
 mod original_history;
 mod paginated_fork;
 mod pending_thread_metadata;
+mod presentation_history;
+mod presentation_retention;
 mod projects;
 mod read_thread;
 mod revert_thread;
@@ -161,6 +163,8 @@ pub struct LocalThreadStore {
     writer_lock_coordinator: Arc<WriterLockCoordinator>,
     state_db: Option<StateDbHandle>,
     thread_history_db: Arc<OnceCell<sqlx::SqlitePool>>,
+    legacy_timeline: Arc<Mutex<Option<thread_history::CachedTimeline>>>,
+    presentation_validation: Arc<Mutex<Option<presentation_history::ValidationStamp>>>,
     /// Queue local history writers before they take a pool connection so readers
     /// can use the other connections while SQLite's single writer is busy.
     thread_history_writer: Arc<Semaphore>,
@@ -300,6 +304,8 @@ impl LocalThreadStore {
             writer_lock_coordinator,
             state_db,
             thread_history_db: Arc::new(OnceCell::new()),
+            legacy_timeline: Arc::new(Mutex::new(None)),
+            presentation_validation: Arc::new(Mutex::new(None)),
             thread_history_writer: Arc::new(Semaphore::new(/* permits */ 1)),
             thread_data_cleanup: None,
             realtime_frames_local_enabled: Arc::new(AtomicBool::new(false)),
@@ -671,6 +677,13 @@ impl ThreadStore for LocalThreadStore {
         Box::pin(LocalThreadStore::load_history(self, params))
     }
 
+    fn load_presentation_history(
+        &self,
+        params: LoadThreadHistoryParams,
+    ) -> ThreadStoreFuture<'_, StoredThreadHistory> {
+        Box::pin(presentation_history::load(self, params))
+    }
+
     fn load_latest_model_context(
         &self,
         params: LoadThreadHistoryParams,
@@ -937,9 +950,28 @@ impl ThreadStore for LocalThreadStore {
         params: UpdateThreadMetadataParams,
     ) -> ThreadStoreFuture<'_, Option<StoredThread>> {
         Box::pin(async move {
-            update_thread_metadata::update_thread_metadata(self, params)
-                .await
-                .map(Some)
+            update_thread_metadata::update_thread_metadata(
+                self,
+                params,
+                update_thread_metadata::MetadataWritePolicy::Compatible,
+            )
+            .await
+            .map(Some)
+        })
+    }
+
+    fn publish_thread_metadata(
+        &self,
+        params: UpdateThreadMetadataParams,
+    ) -> ThreadStoreFuture<'_, ()> {
+        Box::pin(async move {
+            update_thread_metadata::update_thread_metadata(
+                self,
+                params,
+                update_thread_metadata::MetadataWritePolicy::Required,
+            )
+            .await
+            .map(|_| ())
         })
     }
 
@@ -1314,6 +1346,7 @@ mod tests {
         let turn_context = |model: &str, approval_policy| {
             RolloutItem::TurnContext(TurnContextItem {
                 turn_id: Some("turn-1".to_string()),
+                owner_input_batch: None,
                 root_turn_id: None,
                 direct_only_tool_namespaces: None,
                 disabled_plugin_ids: None,

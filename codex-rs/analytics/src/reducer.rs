@@ -4104,6 +4104,8 @@ fn sandbox_policy_mode(permission_profile: &PermissionProfile, cwd: &Path) -> &'
         PermissionProfile::Disabled => "full_access",
         PermissionProfile::External { .. } => "external_sandbox",
         PermissionProfile::Managed { .. } => {
+            // Analytics labels must not probe local or network paths. The profile
+            // may describe a remote executor whose roots are inaccessible here.
             let file_system_policy = permission_profile.file_system_sandbox_policy();
             if file_system_policy.has_full_disk_write_access() {
                 if permission_profile.network_sandbox_policy().is_enabled() {
@@ -4111,10 +4113,7 @@ fn sandbox_policy_mode(permission_profile: &PermissionProfile, cwd: &Path) -> &'
                 } else {
                     "external_sandbox"
                 }
-            } else if file_system_policy
-                .get_writable_roots_with_cwd(cwd)
-                .is_empty()
-            {
+            } else if !file_system_policy.has_configured_writable_roots_with_cwd(cwd) {
                 "read_only"
             } else {
                 "workspace_write"
@@ -4384,6 +4383,24 @@ mod tests {
         assert_eq!(
             sandbox_policy_mode(&permission_profile, Path::new("/")),
             "external_sandbox"
+        );
+    }
+
+    #[test]
+    fn managed_remote_roots_report_write_intent_without_filesystem_access() {
+        let roots = [
+            codex_utils_path_uri::PathUri::parse("file://server/share/profile")
+                .expect("valid remote root"),
+        ];
+        let profile = PermissionProfile::workspace_write_with_path_uris(
+            &roots,
+            NetworkSandboxPolicy::Restricted,
+            true,
+            true,
+        );
+        assert_eq!(
+            sandbox_policy_mode(&profile, Path::new("/")),
+            "workspace_write"
         );
     }
 

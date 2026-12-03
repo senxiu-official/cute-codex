@@ -76,6 +76,68 @@ pub struct InitializeCapabilities {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
+    /// Every opened public text item receives a full terminal snapshot, including
+    /// cancellation, upstream failure and early EOF, retained in thread history.
+    #[serde(default)]
+    pub full_text_item_terminal: bool,
+    /// Private launch-bound common ExternalInput control API version, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_version: Option<u32>,
+    /// Supported submit envelope versions; control status/retry remains v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_versions: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_images_v1: Option<bool>,
+    /// Durable display-only append/status and timeline support on the bound receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub presentation_version: Option<u32>,
+    /// Supported delivery modes for the private bound receiver. Absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_deliveries: Option<Vec<codex_protocol::external_input::Delivery>>,
+    /// Owner admission and gate controls on the bound receiver: `exclusive_turn`
+    /// submit, `thread/externalInput/resume` and `thread/externalInput/interrupt`.
+    /// Absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_control_version: Option<u32>,
+    /// Accept an ephemeral notice only in the exact active regular turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_turn_notice: Option<u32>,
+    /// One launch-bound cutex-asks ANSWER turn through the owner-Stop gate,
+    /// without globally resuming ExternalInput. Absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_stop_answer: Option<u32>,
+    /// Atomic ordered publication, shared passive capacity and boundary receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_input_ordered_batch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub maintenance_admission_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub maintenance_interrupt_version: Option<u32>,
+    /// Atomic owner input + canonical ExternalInput envelopes on turn/start and turn/steer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner_input_carries: Option<u32>,
+    /// Ordered original owner prefix plus carrier, admitted as one new turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner_input_batch: Option<u32>,
+    /// cutex fork: `thread/toolGate/set` and `thread/toolGate/changed` on the
+    /// bound receiver (agent pause at the next tool boundary). Absent on older
+    /// servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tool_gate_version: Option<u32>,
     pub user_agent: String,
     /// Absolute path to the server's $CODEX_HOME directory.
     pub codex_home: AbsolutePathBuf,

@@ -1805,15 +1805,28 @@ async fn worktrees_overview_groups_by_project_or_directory() {
             "{directory_popup}"
         );
     }
-    let mut directory_grouping = directory_popup
+    let mut directory_rows = directory_popup
         .lines()
-        .map(|line| line.split('│').next().unwrap_or(line).trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for (heading, stable) in directory_headings.iter().rev() {
-        directory_grouping = directory_grouping.replace(heading, stable);
+        .map(|line| line.split('│').next().unwrap_or(line).trim_end().to_owned())
+        .collect::<Vec<_>>();
+    // Long Windows paths can truncate to identical labels. Bind each expected
+    // heading to its thread instead of globally replacing ambiguous display text.
+    for ((heading, stable), title) in directory_headings.iter().zip([
+        "Primary README",
+        "Linked README",
+        "Primary child",
+        "Linked child",
+        "Nested repository",
+    ]) {
+        let thread_row = directory_rows
+            .iter()
+            .position(|row| row.contains(title))
+            .unwrap();
+        let heading_row = &mut directory_rows[thread_row - 1];
+        assert!(heading_row.contains(heading), "{title}: {heading_row}");
+        *heading_row = heading_row.replace(heading, stable);
     }
-    let directory_grouping = directory_grouping.replace('\\', "/");
+    let directory_grouping = directory_rows.join("\n").replace('\\', "/");
     insta::with_settings!({snapshot_path => "../snapshots"}, {
         insta::assert_snapshot!(
             "agents_overview_worktree_grouping",

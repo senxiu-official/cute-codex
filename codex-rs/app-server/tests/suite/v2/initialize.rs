@@ -55,16 +55,29 @@ async fn initialize_uses_client_info_name_as_originator() -> Result<()> {
         anyhow::bail!("expected initialize response, got {message:?}");
     };
     let InitializeResponse {
+        full_text_item_terminal,
         user_agent,
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        external_input_version,
+        presentation_version,
+        external_input_control_version,
+        owner_input_carries,
+        tool_gate_version,
+        ..
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_vscode/"));
     assert_eq!(response_codex_home, expected_codex_home);
+    assert!(full_text_item_terminal);
     assert_eq!(platform_family, std::env::consts::FAMILY);
     assert_eq!(platform_os, std::env::consts::OS);
+    assert_eq!(external_input_version, None);
+    assert_eq!(presentation_version, None);
+    assert_eq!(external_input_control_version, None);
+    assert_eq!(owner_input_carries, None);
+    assert_eq!(tool_gate_version, None);
     Ok(())
 }
 
@@ -171,12 +184,21 @@ async fn initialize_respects_originator_override_env_var() -> Result<()> {
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        external_input_version,
+        presentation_version,
+        external_input_control_version,
+        tool_gate_version,
+        ..
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_originator_via_env_var/"));
     assert_eq!(response_codex_home, expected_codex_home);
     assert_eq!(platform_family, std::env::consts::FAMILY);
     assert_eq!(platform_os, std::env::consts::OS);
+    assert_eq!(external_input_version, None);
+    assert_eq!(presentation_version, None);
+    assert_eq!(external_input_control_version, None);
+    assert_eq!(tool_gate_version, None);
     Ok(())
 }
 

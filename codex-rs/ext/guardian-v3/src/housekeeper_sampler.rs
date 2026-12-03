@@ -245,8 +245,9 @@ impl HousekeeperSampler {
             }
         }
         ResponsesApiRequest {
+            instructions: None,
             request_country: Default::default(),
-            model: self.model.slug.clone(),
+            model: self.model.request_model().to_owned(),
             input,
             tools: None,
             tool_choice: "none".to_owned(),

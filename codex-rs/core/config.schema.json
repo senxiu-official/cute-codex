@@ -3304,6 +3304,10 @@
           "description": "Whether hosted web search may access the live web.",
           "type": "boolean"
         },
+        "instructions_field": {
+          "description": "Cutex fork: send base instructions in the top-level Responses `instructions` field (the pre-0.162 request shape) instead of a prefixed `developer` input message, for Responses-compatible providers that reject developer-role instructions. Default false.",
+          "type": "boolean"
+        },
         "remote_compaction": {
           "allOf": [
             {
@@ -5344,6 +5348,14 @@
         }
       },
       "type": "object"
+    },
+    "ToolSchemaCompat": {
+      "description": "Compatibility lowering applied to function / MCP tool parameter schemas right before they are serialized into a model request (config `tool_schema_compat`).\n\n`off` (default) sends the schemas unchanged. `strict` rewrites every `enum` so it sits next to one `type` that all of its values share (mixed or mismatched values become strings, `null` leaves the enum and a `[T, \"null\"]` type), for providers whose function declarations reject anything else.",
+      "enum": [
+        "off",
+        "strict"
+      ],
+      "type": "string"
     },
     "ToolSuggestConfig": {
       "additionalProperties": false,
@@ -8951,6 +8963,18 @@
       "default": null,
       "description": "When set, restricts the login mechanism users may use."
     },
+    "generated_image_history_keep": {
+      "description": "cute-codex: how many of the newest images stay inline when generated images are put away (default 5). Must be at least 1 and below `generated_image_history_max_inline`.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "generated_image_history_max_inline": {
+      "description": "cute-codex: once more than this many generated images (image tool outputs with a saved file) are still sent inline, put away all but the newest `generated_image_history_keep` images at the next turn start; a put-away image is sent as a short text placeholder naming its saved file. Unset: off.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
     "ghost_snapshot": {
       "allOf": [
         {
@@ -9087,6 +9111,14 @@
       "description": "Optional override of model selection.",
       "type": "string"
     },
+    "model_auto_compact_percent": {
+      "default": null,
+      "description": "Automatic compaction as a percentage of the resolved nominal window.",
+      "format": "uint8",
+      "maximum": 100.0,
+      "minimum": 1.0,
+      "type": "integer"
+    },
     "model_auto_compact_token_limit": {
       "description": "Token usage threshold triggering auto-compaction of conversation history.",
       "format": "int64",
@@ -9107,6 +9139,11 @@
         }
       ],
       "description": "Optional path to a JSON model catalog (applied on startup only). Per-thread `config` overrides are accepted but do not reapply this (no-ops)."
+    },
+    "model_context_settings_v1": {
+      "default": false,
+      "description": "Opt in to per-model context and compaction settings taking precedence.",
+      "type": "boolean"
     },
     "model_context_window": {
       "description": "Size of the context window for the model, in tokens.",
@@ -9366,11 +9403,23 @@
       "minimum": 0.0,
       "type": "integer"
     },
+    "thread_unload_enabled": {
+      "description": "Automatically unload idle app-server threads after their last subscriber disconnects. Defaults to true. Persistent hosts may disable this; explicit shutdown still works. Changes require a server restart.",
+      "type": "boolean"
+    },
     "tool_output_token_limit": {
       "description": "Token budget applied when storing tool/function outputs in the context manager.",
       "format": "uint",
       "minimum": 0.0,
       "type": "integer"
+    },
+    "tool_schema_compat": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ToolSchemaCompat"
+        }
+      ],
+      "description": "Compatibility lowering of tool parameter schemas sent to the model: `off` (default, unchanged) or `strict` (every `enum` gets one `type` that all of its values share; for providers whose function declarations refuse mixed, typeless or nullable enums)."
     },
     "tool_suggest": {
       "allOf": [

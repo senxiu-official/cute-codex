@@ -443,7 +443,7 @@ impl App {
         }
         let live = self
             .install_thread_attachment(app_server, thread_id, prepared, ChannelMode::ReplaceLive)
-            .await;
+            .await?;
         if replace_active {
             self.set_thread_active(thread_id, /*active*/ true).await;
             self.active_thread_rx = self.ensure_thread_channel(thread_id).receiver.take();
@@ -458,7 +458,7 @@ impl App {
         thread_id: ThreadId,
         prepared: PreparedAttachment,
         channel_mode: ChannelMode<'_>,
-    ) -> bool {
+    ) -> Result<bool> {
         let incoming = match channel_mode {
             ChannelMode::ReplaceLive => None,
             ChannelMode::Reuse(updates) => Some(updates),
@@ -495,6 +495,7 @@ impl App {
                 let mut session = self
                     .session_state_for_thread_read(thread_id, &thread, cwd)
                     .await;
+                session.presentation_timeline = app_server.presentation_timeline(thread_id).await?;
                 // Reads have no settings. Keep this cached thread's permissions rather than
                 // inferring them from the conversation that is currently displayed.
                 if let Some(channel) = self.thread_event_channels.get(&thread_id)
@@ -592,7 +593,7 @@ impl App {
         store.replay_may_have_output |= replay_may_have_output;
         store.merge_recap_progress(recap_progress);
         store.rebase_buffer_after_session_refresh();
-        live_attached
+        Ok(live_attached)
     }
 
     /// Replaces the chat widget, carrying composer preferences and the editor yank, and
@@ -1225,7 +1226,7 @@ impl App {
             .set_queue_submissions_until_session_configured(/*queue*/ false);
         match result {
             Ok(started) => {
-                self.chat_widget.mark_fresh_task_for_sparkle(&started);
+                self.chat_widget.sync_started_thread_sparkle(&started);
                 let thread_id = started.session.thread_id;
                 if started.task_tools_available {
                     app_server.remember_task_tool_thread(thread_id);
@@ -1782,18 +1783,12 @@ impl App {
             ChatWidget::new_with_app_event(init),
             Some(&started.session.model_provider_id),
         );
-        if matches!(
-            presentation,
-            ThreadAttachPresentation::Fresh | ThreadAttachPresentation::FreshWithDraft
-        ) {
-            self.chat_widget.mark_fresh_task_for_sparkle(&started);
-            // FreshWithDraft inherits its provisional replay at the handoff.
-            if matches!(presentation, ThreadAttachPresentation::Fresh) {
-                self.chat_widget
-                    .empty_state_animation
-                    .borrow_mut()
-                    .start_fresh();
-            }
+        self.chat_widget.sync_started_thread_sparkle(&started);
+        if matches!(presentation, ThreadAttachPresentation::Fresh) {
+            self.chat_widget
+                .empty_state_animation
+                .borrow_mut()
+                .start_fresh();
         }
         self.chat_widget
             .set_task_mentions_enabled(started.task_tools_available);

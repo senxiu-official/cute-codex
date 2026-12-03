@@ -1181,7 +1181,9 @@ fn requested_model_is_available(
 fn find_model_by_longest_prefix(model: &str, candidates: &[ModelInfo]) -> Option<ModelInfo> {
     let mut best: Option<ModelInfo> = None;
     for candidate in candidates {
-        if !model.starts_with(&candidate.slug) {
+        if (candidate.request_model.is_some() && model != candidate.slug)
+            || !model.starts_with(&candidate.slug)
+        {
             continue;
         }
         let is_better_match = if let Some(current) = best.as_ref() {
@@ -1213,6 +1215,7 @@ fn find_model_by_namespaced_suffix(model: &str, candidates: &[ModelInfo]) -> Opt
         return None;
     }
     find_model_by_longest_prefix(suffix, candidates)
+        .filter(|candidate| candidate.request_model.is_none())
 }
 
 /// Selects owned model metadata without applying configuration overrides.
@@ -1246,6 +1249,12 @@ fn construct_model_info(
         origin: ModelOrigin::Synthetic,
     });
     let mut metadata = Arc::unwrap_or_clone(resolved.model);
+    if config.model_context_settings_v1 && resolved.origin == ModelOrigin::Synthetic {
+        // Keep the generic window only for internal budgets, never as a row or server cap.
+        metadata.runtime_context_window_fallback = metadata.resolved_context_window();
+        metadata.context_window = None;
+        metadata.max_context_window = None;
+    }
     metadata.slug = model.to_owned();
     resolved.model = model_info::with_config_overrides(metadata, config).into();
     resolved

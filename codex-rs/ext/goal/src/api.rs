@@ -280,6 +280,7 @@ impl GoalService {
         };
 
         if let Some(runtime) = runtime.as_ref() {
+            runtime.goal_presence().set(true);
             runtime.clear_pending_turn_start_options().await;
         }
 
@@ -329,6 +330,9 @@ impl GoalService {
                 GoalServiceError::Internal(format!("failed to clear thread goal: {err}"))
             })?;
         let cleared = cleared_goal.is_some();
+        if let Some(runtime) = runtime.as_ref() {
+            runtime.goal_presence().set(false);
+        }
         if cleared && let Some(runtime) = runtime.as_ref() {
             runtime.clear_pending_turn_start_options().await;
         }

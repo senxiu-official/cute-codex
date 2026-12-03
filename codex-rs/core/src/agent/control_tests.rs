@@ -368,6 +368,37 @@ async fn persisted_originator(thread: &CodexThread) -> String {
         .expect("originator should be persisted")
 }
 
+#[tokio::test]
+async fn parent_interrupt_closes_external_input_without_owner_stop_provenance() {
+    let harness = AgentControlHarness::new().await;
+    let (child_id, child) = harness.start_thread().await;
+    child.ensure_rollout_materialized().await;
+    child.flush_rollout().await.unwrap();
+    child
+        .session
+        .bind_external_input(
+            "owner",
+            crate::context::CanonicalBytePolicy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    // Exercise the production parent/control cancellation, not the host Stop API.
+    harness
+        .control
+        .interrupt_agent(child_id, Op::Interrupt)
+        .await
+        .unwrap();
+    child
+        .update_thread_settings(codex_protocol::protocol::ThreadSettingsOverrides::default())
+        .await
+        .unwrap();
+    let state = child.session.external_input.lock().await;
+    let runtime = state.as_ref().unwrap();
+    assert!(runtime.paused);
+    assert!(!runtime.stopped);
+}
+
 fn has_subagent_notification<'a>(
     history_items: impl IntoIterator<Item = &'a ResponseItem>,
 ) -> bool {

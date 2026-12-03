@@ -1,3 +1,5 @@
+> This page documents upstream OpenAI Codex. For cute-codex, see the [fork README](../README.md) and [contributor guide](../AGENTS.md).
+
 ## Installing & building
 
 ### System requirements

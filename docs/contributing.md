@@ -1,3 +1,5 @@
+> This page documents upstream OpenAI Codex. For cute-codex, see the [fork README](../README.md) and [contributor guide](../AGENTS.md).
+
 ## Contributing
 
 We welcome community contributions through the [openai/codex issue tracker](https://github.com/openai/codex/issues). Bug reports, root-cause analyses, and feature requests help us understand what matters most and improve Codex.

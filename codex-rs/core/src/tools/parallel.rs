@@ -26,6 +26,9 @@ use crate::tools::lifecycle::notify_tool_aborted;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolArgumentDiffConsumer;
+use crate::tools::repeated_failures::RepeatedToolFailures;
+use crate::tools::repeated_failures::ToolCallKey;
+use crate::tools::repeated_failures::failed_output_text;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
 use codex_analytics::IncompleteReason;
@@ -149,6 +152,19 @@ impl ToolCallRuntime {
         call: ToolCall,
         cancellation_token: CancellationToken,
     ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
+        // Checked when the call is accepted so a refused repeat never reaches dispatch.
+        let repeated_failures = self
+            .step_context
+            .turn
+            .extension_data
+            .get_or_init(RepeatedToolFailures::default);
+        let failure_key = ToolCallKey::new(&call.tool_name, &call.payload);
+        if let Some(refusal) = repeated_failures.refusal(&failure_key) {
+            let response = Self::failure_response(call, FunctionCallError::RespondToModel(refusal));
+            return Either::Left(std::future::ready(Ok(ResponseItemEnvelope::new(
+                response.into(),
+            ))));
+        }
         let error_call = call.clone();
         let source = call.direct_source();
         let file_backed_tool_audio = self
@@ -169,7 +185,7 @@ impl ToolCallRuntime {
             cancellation_token,
             Arc::clone(&call_state),
         );
-        async move {
+        Either::Right(async move {
             let result = future.await;
             let mut recorded_call =
                 recorded_call.filter(|(_, recording)| recording.strong_count() > 0);
@@ -196,8 +212,9 @@ impl ToolCallRuntime {
                 recorded_call,
                 &item_id_generator,
             );
+            repeated_failures.record(failure_key, failed_output_text(&response.item));
             Ok(response)
-        }
+        })
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -209,6 +226,18 @@ impl ToolCallRuntime {
         cancellation_token: CancellationToken,
         call_state: Arc<ToolCallState>,
     ) -> impl std::future::Future<Output = Result<AnyToolResult, FunctionCallError>> {
+        let maintenance_permit = match self.session.maintenance_execution.tool() {
+            Ok(permit) => permit,
+            Err(reason) => {
+                return Either::Left(std::future::ready(Err(FunctionCallError::Fatal(
+                    reason.into(),
+                ))));
+            }
+        };
+        *call_state
+            .maintenance_execution
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(maintenance_permit);
         if let Err(err) =
             call_state
                 .invocation

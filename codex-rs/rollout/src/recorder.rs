@@ -84,6 +84,7 @@ pub struct RolloutRecorder {
     tx: Sender<RolloutCmd>,
     writer_task: Arc<RolloutWriterTask>,
     pub(crate) rollout_path: PathBuf,
+    codex_home: PathBuf,
 }
 
 #[derive(Clone)]
@@ -1081,6 +1082,7 @@ impl RolloutRecorder {
             tx,
             writer_task,
             rollout_path,
+            codex_home: config.codex_home().to_owned(),
         })
     }
 
@@ -1105,8 +1107,21 @@ impl RolloutRecorder {
         if items.is_empty() {
             return Ok(());
         }
+        let mut persisted = items.to_vec();
+        let codex_home = self.codex_home.clone();
+        // Blob decoding, hashing and durability barriers must not block a Tokio
+        // worker. Only this persistence copy is changed; live model input stays.
+        let persisted = tokio::task::spawn_blocking(move || {
+            for item in &mut persisted {
+                crate::policy::strip_saved_generated_image(item);
+                crate::policy::externalize_saved_tool_images(item, &codex_home);
+            }
+            persisted
+        })
+        .await
+        .map_err(IoError::other)?;
         self.tx
-            .send(RolloutCmd::AddItems(items.to_vec()))
+            .send(RolloutCmd::AddItems(persisted))
             .await
             .map_err(|e| {
                 self.writer_task.terminal_failure().unwrap_or_else(|| {
@@ -1160,28 +1175,63 @@ impl RolloutRecorder {
     pub async fn load_rollout_items(
         path: &Path,
     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
+        Self::read_history(path, false).await
+    }
+
+    /// Bound recovery needs a complete external input ledger.
+    pub async fn load_external_input_history(
+        path: &Path,
+    ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>)> {
+        let (items, thread_id, _) = Self::read_history(path, true).await?;
+        Ok((items, thread_id))
+    }
+
+    async fn read_history(
+        path: &Path,
+        require_ledger: bool,
+    ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
         trace!("Resuming rollout from {path:?}");
-        compression::read_rollout_lines(path, |reader| {
+        let display_path = path.to_path_buf();
+        compression::read_rollout_lines(path, move |reader| {
             let mut items: Vec<RolloutItem> = Vec::new();
             let mut thread_id: Option<ThreadId> = None;
             let mut parse_errors = 0usize;
             let mut saw_non_empty_line = false;
-            for line in reader {
+            for (index, line) in reader.enumerate() {
+                let line_number = index + 1;
                 let line = line?;
                 if line.trim().is_empty() {
+                    continue;
+                }
+                if crate::is_crash_residue_line(line.as_bytes()) {
+                    warn!(
+                        "skipping crash residue rollout line ({} bytes with NUL, not a record) in {display_path:?}",
+                        line.len()
+                    );
                     continue;
                 }
                 saw_non_empty_line = true;
                 let mut value: Value = match serde_json::from_str(&line) {
                     Ok(value) => value,
                     Err(e) => {
-                        warn!("failed to parse line as JSON: {line:?}, error: {e}");
+                        warn!("invalid rollout JSON at {display_path:?} line {line_number}, column {}", e.column());
+                        if e.is_eof() && is_truncated_non_ledger_response(&line) {
+                            continue;
+                        }
+                        if require_ledger {
+                            return Err(IoError::new(std::io::ErrorKind::InvalidData,
+                                format!("invalid rollout JSON at line {line_number}, column {}", e.column())));
+                        }
                         parse_errors = parse_errors.saturating_add(1);
                         continue;
                     }
                 };
                 if strip_legacy_ghost_snapshot_rollout_line(&mut value) {
                     trace!("skipping legacy ghost_snapshot rollout line");
+                    continue;
+                }
+                if crate::is_retired_rollout_line(&value) {
+                    trace!("skipping retired rollout line");
                     continue;
                 }
                 if thread_id.is_none() {
@@ -1193,8 +1243,12 @@ impl RolloutRecorder {
 
                 let rollout_line = match crate::decode_rollout_line(value) {
                     Ok(rollout_line) => rollout_line,
-                    Err(e) => {
-                        trace!("failed to parse rollout line: {e}");
+                    Err(_) => {
+                        warn!("invalid rollout record at {display_path:?} line {line_number}");
+                        if require_ledger {
+                            return Err(IoError::new(std::io::ErrorKind::InvalidData,
+                                format!("invalid rollout record at line {line_number}")));
+                        }
                         parse_errors = parse_errors.saturating_add(1);
                         continue;
                     }
@@ -2096,6 +2150,16 @@ struct JsonlWriter {
     file: tokio::fs::File,
 }
 
+// Match only the writer's canonical header, before any user content. Neither
+// response variant carries an external delivery fact or canonical message.
+fn is_truncated_non_ledger_response(line: &str) -> bool {
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^\{"timestamp":"[0-9TZ.:-]+",(?:"ordinal":[0-9]+,)?"type":"response_item","payload":\{"type":"(?:reasoning|custom_tool_call)","#)
+            .expect("valid rollout header pattern")
+    });
+    HEADER.is_match(line)
+}
+
 #[derive(serde::Serialize)]
 struct RolloutLineRef<'a> {
     timestamp: String,
@@ -2241,6 +2305,7 @@ async fn resume_candidate_matches_cwd(
             | RolloutItem::InterAgentCommunicationMetadata { .. }
             | RolloutItem::Compacted(_)
             | RolloutItem::WorldState(_)
+            | RolloutItem::ExternalInput(_)
             | RolloutItem::RealtimeItem(_)
             | RolloutItem::TokenUsageRecord(_)
             | RolloutItem::RetainedContext(_)

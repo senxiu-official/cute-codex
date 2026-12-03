@@ -158,6 +158,17 @@ where
             });
             runtime.set_enabled(enabled);
             self.goal_service.register_runtime(&runtime);
+            // Seed the cache that decides whether goal-mutation tools are offered,
+            // so the first request already has the tool list later steps will use.
+            match self
+                .state_dbs
+                .thread_goals()
+                .get_thread_goal(thread_id)
+                .await
+            {
+                Ok(goal) => runtime.goal_presence().set(goal.is_some()),
+                Err(err) => tracing::warn!("failed to read goal at thread start: {err}"),
+            }
         })
     }
 
@@ -281,6 +292,7 @@ where
             else {
                 return;
             };
+            runtime.goal_presence().set(goal.is_some());
             if let Some(goal) = goal
                 && matches!(
                     goal.status,
@@ -600,10 +612,17 @@ where
                 self.metrics.clone(),
             ),
         ];
+        // Offering `update_goal` on a thread without a goal invites models to call it
+        // speculatively, and every such call fails. The list changes only when a goal
+        // is created or cleared, so the cached request prefix stays stable otherwise.
+        let goal_presence = runtime.goal_presence();
+        let may_have_goal = goal_presence.may_have_goal();
         tools
             .into_iter()
+            .filter(|tool| may_have_goal || !tool.requires_existing_goal())
             .map(|mut tool| {
                 tool.execution_allowed = runtime.tools_available();
+                tool.goal_presence = Arc::clone(&goal_presence);
                 Arc::new(tool) as Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>
             })
             .collect()

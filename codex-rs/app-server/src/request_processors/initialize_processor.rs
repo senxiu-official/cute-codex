@@ -20,6 +20,8 @@ const NON_ORIGINATING_CLIENT_NAMES: &[&str] = &["codex_app_server_daemon", "code
 
 #[derive(Clone)]
 pub(crate) struct InitializeRequestProcessor {
+    external_input_version: Option<u32>,
+    external_input_images: bool,
     gateway_login_control: Arc<codex_login::GatewayLoginControl>,
     gateway_login_initialized: Arc<std::sync::OnceLock<()>>,
     outgoing: Arc<OutgoingMessageSender>,
@@ -30,6 +32,12 @@ pub(crate) struct InitializeRequestProcessor {
 }
 
 impl InitializeRequestProcessor {
+    pub(crate) fn with_external_input_version(mut self, version: Option<u32>, images: bool) -> Self {
+        self.external_input_images = images;
+        self.external_input_version = version;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         gateway_login_control: Arc<codex_login::GatewayLoginControl>,
@@ -40,6 +48,8 @@ impl InitializeRequestProcessor {
         user_verification: Arc<crate::user_verification::Service>,
     ) -> Self {
         Self {
+            external_input_version: None,
+            external_input_images: false,
             gateway_login_control,
             gateway_login_initialized: Arc::new(std::sync::OnceLock::new()),
             outgoing,
@@ -213,6 +223,24 @@ impl InitializeRequestProcessor {
 
         let user_agent = get_codex_user_agent();
         let response = InitializeResponse {
+            full_text_item_terminal: true,
+            external_input_version: self.external_input_version,
+            external_input_versions: self.external_input_version.map(|_| if self.external_input_images { vec![1, 2, 3] } else { vec![1, 2] }),
+            external_input_images_v1: self.external_input_images.then_some(true),
+            presentation_version: self.external_input_version,
+            external_input_deliveries: self.external_input_version.map(|_| {
+                use codex_protocol::external_input::Delivery;
+                vec![Delivery::AfterTurn, Delivery::Passive, Delivery::Soon]
+            }),
+            external_input_control_version: self.external_input_version.map(|_| 1),
+            external_input_turn_notice: self.external_input_version.map(|_| 1),
+            external_input_stop_answer: self.external_input_version.map(|_| 1),
+            external_input_ordered_batch: self.external_input_version.map(|_| 1),
+            maintenance_admission_version: self.external_input_version.map(|_| 1),
+            maintenance_interrupt_version: self.external_input_version.map(|_| 1),
+            owner_input_carries: self.external_input_version.map(|_| 1),
+            owner_input_batch: self.external_input_version.map(|_| 1),
+            tool_gate_version: self.external_input_version.map(|_| 1),
             user_agent,
             codex_home,
             platform_family: std::env::consts::FAMILY.to_string(),

@@ -109,8 +109,7 @@ impl ChatWidget {
             ConfigToggle::Animations | ConfigToggle::ComposerStars => {
                 self.bottom_pane.set_motion_preferences(tui);
                 let model = self.current_model().to_string();
-                self.bottom_pane.stop_ineligible_sparkle(&model, tui);
-                self.bottom_pane.select_sparkle_model(&model, tui);
+                self.bottom_pane.sync_model_sparkle(&model, tui);
             }
             ConfigToggle::PasteDetection => self.bottom_pane.set_disable_paste_burst(
                 /*disabled*/ tui.disable_paste_burst.unwrap_or(/*default*/ false),

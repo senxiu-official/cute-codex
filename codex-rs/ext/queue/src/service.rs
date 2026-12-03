@@ -474,6 +474,7 @@ impl QueuedItemService {
             match thread
                 .start_turn_if_idle(
                     TurnInputRequest::new(item.input)
+                        .automatic_start()
                         .with_responses_metadata(item.responsesapi_client_metadata)
                         .on_start(TurnStartOptions {
                             turn_trigger: Some("queue".to_string()),

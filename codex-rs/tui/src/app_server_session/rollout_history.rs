@@ -353,6 +353,7 @@ impl AppServerSession {
         let mut started =
             started_thread_from_resume_response(response, local_settings, self.path_convention())
                 .await?;
+        started.session.presentation_timeline = self.presentation_timeline(thread_id).await?;
         started.session.fork_parent_title = fork_parent_title;
         if self.task_tools_available(thread_id) {
             self.remember_task_tool_thread(thread_id);

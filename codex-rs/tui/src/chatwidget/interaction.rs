@@ -168,6 +168,13 @@ impl ChatWidget {
         key_event: KeyEvent,
         activation_key: Option<crate::key_hint::KeyBinding>,
     ) -> KeyEventAction {
+        if key_event.kind == KeyEventKind::Press
+            && key_event.modifiers == KeyModifiers::ALT
+            && key_event.code == KeyCode::Char('n')
+        {
+            self.refresh_notification_control(/*cycle*/ true);
+            return KeyEventAction::None;
+        }
         if self.handle_quick_dial_menu(key_event) {
             return KeyEventAction::None;
         }

@@ -55,6 +55,23 @@ const STATUS_LINE_USE_THEME_COLORS_ITEM_ID: &str = "status-line-use-theme-colors
 #[derive(EnumIter, EnumString, Display, Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 #[strum(serialize_all = "kebab_case")]
 pub(crate) enum StatusLineItem {
+    /// Inert reviewed launch label, never account identity.
+    #[strum(to_string = "cutex_profile", serialize = "custom:profile")]
+    CustomProfile,
+    /// Inert reviewed static greeting.
+    #[strum(
+        to_string = "cutex_welcome",
+        serialize = "custom:bon-voyage",
+        serialize = "cutex_bon_voyage"
+    )]
+    CustomBonVoyage,
+    /// Per-session Cutex external notification priority.
+    #[strum(
+        to_string = "cutex_notification",
+        serialize = "notification",
+        serialize = "custom:notification"
+    )]
+    Notification,
     /// The current model name.
     #[strum(to_string = "model", serialize = "model-name")]
     ModelName,
@@ -67,6 +84,25 @@ pub(crate) enum StatusLineItem {
 
     /// Current working directory path.
     CurrentDir,
+    /// Working directory with display-only path aliases.
+    #[strum(to_string = "cutex_workdir")]
+    CutexWorkdir,
+    #[strum(to_string = "cutex_agent_name")]
+    CutexAgentName,
+    #[strum(to_string = "cutex_context_remaining")]
+    CutexContextRemaining,
+    #[strum(to_string = "cutex_fable_limit_bar")]
+    CutexFableLimitBar,
+    #[strum(to_string = "cutex_simple_five_hour_limit")]
+    CutexSimpleFiveHourLimit,
+    #[strum(to_string = "cutex_aligned_profile")]
+    CutexAlignedProfile,
+    #[strum(to_string = "cutex_fable_limit")]
+    CutexFableLimit,
+    #[strum(to_string = "cutex_customized_limit")]
+    CutexCustomizedLimit,
+    #[strum(to_string = "cutex_customized_limit_bar")]
+    CutexCustomizedLimitBar,
 
     /// Project root directory (if detected).
     #[strum(
@@ -113,9 +149,33 @@ pub(crate) enum StatusLineItem {
 
     /// Remaining usage on the secondary rate limit.
     WeeklyLimit,
+    #[strum(to_string = "cutex_five_hour_limit")]
+    CutexFiveHourLimit,
+    #[strum(to_string = "cutex_weekly_limit")]
+    CutexWeeklyLimit,
+    #[strum(to_string = "cutex_simple_weekly_limit")]
+    CutexSimpleWeeklyLimit,
+    #[strum(to_string = "cutex_newline")]
+    CutexNewline,
+    #[strum(to_string = "cutex_welcome_indentation")]
+    CutexWelcomeIndentation,
+    #[strum(to_string = "cutex_space_2")]
+    CutexSpace2,
+    #[strum(to_string = "cutex_space_4")]
+    CutexSpace4,
+    #[strum(to_string = "cutex_space_6")]
+    CutexSpace6,
+    #[strum(to_string = "cutex_space_8")]
+    CutexSpace8,
+    #[strum(to_string = "cutex_space_10")]
+    CutexSpace10,
 
     /// Codex application version.
     CodexVersion,
+
+    /// Cutex release version, shown only when newer than the local registry.
+    #[strum(to_string = "cutex_version")]
+    CutexVersion,
 
     /// Total context window size in tokens.
     ContextWindowSize,
@@ -179,6 +239,32 @@ impl StatusLineItem {
     /// User-visible description shown in the popup.
     pub(crate) fn description(self) -> &'static str {
         match self {
+            Self::CutexAgentName => "Agent name and assigned project badge",
+            Self::CutexContextRemaining => "Remaining context percentage",
+            Self::CutexFableLimitBar => "Fable-only quota and reset countdown with progress bar",
+            Self::CutexSimpleFiveHourLimit => "Time until reset and remaining 5h quota",
+            Self::CutexAlignedProfile => "Profile centered in the Welcome display width",
+            Self::CutexCustomizedLimit => "Profile endpoint remaining quota and reset countdown",
+            Self::CutexCustomizedLimitBar => "Profile endpoint remaining quota with progress bar",
+            Self::CutexFableLimit => "Fable-specific remaining weekly quota and reset countdown",
+            Self::CutexWelcomeIndentation => {
+                "Blank columns matching Welcome; animated greeting uses its reserved width"
+            }
+            Self::CutexSpace2
+            | Self::CutexSpace4
+            | Self::CutexSpace6
+            | Self::CutexSpace8
+            | Self::CutexSpace10 => "Fixed blank terminal columns; no separator dots",
+            Self::CutexNewline => "Start a second status line; no blank rows",
+            Self::CutexFiveHourLimit | Self::CutexWeeklyLimit => {
+                "Remaining quota and time until reset; quarter-cell progress bar"
+            }
+            Self::CutexSimpleWeeklyLimit => {
+                "Time until weekly reset and remaining quota; no progress bar"
+            }
+            Self::CustomProfile => "Reviewed launch display label (not account identity)",
+            Self::CustomBonVoyage => "Reviewed static greeting",
+            Self::Notification => "Cutex notification priority (Alt+N to cycle)",
             StatusLineItem::ModelName => "Current model name",
             StatusLineItem::ModelWithReasoning => "Current model name with reasoning level",
             StatusLineItem::Reasoning => "Current reasoning level",
@@ -187,6 +273,7 @@ impl StatusLineItem {
             }
             StatusLineItem::Provider => "Model provider for the active thread",
             StatusLineItem::CurrentDir => "Current working directory",
+            StatusLineItem::CutexWorkdir => "Working directory with configurable display aliases",
             StatusLineItem::ProjectRoot => "Project name (omitted when unavailable)",
             StatusLineItem::Hostname => "Current machine hostname (omitted when unavailable)",
             StatusLineItem::GitBranch => "Current Git branch (omitted when unavailable)",
@@ -212,6 +299,9 @@ impl StatusLineItem {
                 "Remaining usage on the secondary usage limit (omitted when unavailable)"
             }
             StatusLineItem::CodexVersion => "Codex application version",
+            StatusLineItem::CutexVersion => {
+                "Cute-codex release (hidden when current; newer release shown when known)"
+            }
             StatusLineItem::ContextWindowSize => {
                 "Total context window size in tokens (omitted when unknown)"
             }
@@ -243,12 +333,37 @@ impl StatusLineItem {
 
     pub(crate) fn preview_item(self) -> StatusSurfacePreviewItem {
         match self {
+            Self::CutexWelcomeIndentation
+            | Self::CutexSpace2
+            | Self::CutexSpace4
+            | Self::CutexSpace6
+            | Self::CutexSpace8
+            | Self::CutexSpace10 => StatusSurfacePreviewItem::CutexSpacing,
+            Self::CutexNewline => StatusSurfacePreviewItem::CutexNewline,
+            Self::CustomProfile => StatusSurfacePreviewItem::CustomProfile,
+            Self::CustomBonVoyage => StatusSurfacePreviewItem::CustomBonVoyage,
+            Self::Notification => StatusSurfacePreviewItem::Notification,
             StatusLineItem::ModelName => StatusSurfacePreviewItem::Model,
             StatusLineItem::ModelWithReasoning => StatusSurfacePreviewItem::ModelWithReasoning,
             StatusLineItem::Reasoning => StatusSurfacePreviewItem::Reasoning,
             StatusLineItem::Profile => StatusSurfacePreviewItem::Profile,
             StatusLineItem::Provider => StatusSurfacePreviewItem::Provider,
             StatusLineItem::CurrentDir => StatusSurfacePreviewItem::CurrentDir,
+            StatusLineItem::CutexWorkdir => StatusSurfacePreviewItem::CutexWorkdir,
+            StatusLineItem::CutexAgentName => StatusSurfacePreviewItem::CutexAgentName,
+            StatusLineItem::CutexContextRemaining => {
+                StatusSurfacePreviewItem::CutexContextRemaining
+            }
+            StatusLineItem::CutexFableLimitBar => StatusSurfacePreviewItem::CutexFableLimitBar,
+            StatusLineItem::CutexSimpleFiveHourLimit => {
+                StatusSurfacePreviewItem::CutexSimpleFiveHourLimit
+            }
+            StatusLineItem::CutexAlignedProfile => StatusSurfacePreviewItem::CutexAlignedProfile,
+            StatusLineItem::CutexFableLimit => StatusSurfacePreviewItem::CutexFableLimit,
+            StatusLineItem::CutexCustomizedLimit => StatusSurfacePreviewItem::CutexCustomizedLimit,
+            StatusLineItem::CutexCustomizedLimitBar => {
+                StatusSurfacePreviewItem::CutexCustomizedLimitBar
+            }
             StatusLineItem::ProjectRoot => StatusSurfacePreviewItem::ProjectRoot,
             StatusLineItem::Hostname => StatusSurfacePreviewItem::Hostname,
             StatusLineItem::GitBranch => StatusSurfacePreviewItem::GitBranch,
@@ -261,7 +376,13 @@ impl StatusLineItem {
             StatusLineItem::ContextUsed => StatusSurfacePreviewItem::ContextUsed,
             StatusLineItem::FiveHourLimit => StatusSurfacePreviewItem::FiveHourLimit,
             StatusLineItem::WeeklyLimit => StatusSurfacePreviewItem::WeeklyLimit,
+            StatusLineItem::CutexFiveHourLimit => StatusSurfacePreviewItem::CutexFiveHourLimit,
+            StatusLineItem::CutexWeeklyLimit => StatusSurfacePreviewItem::CutexWeeklyLimit,
+            StatusLineItem::CutexSimpleWeeklyLimit => {
+                StatusSurfacePreviewItem::CutexSimpleWeeklyLimit
+            }
             StatusLineItem::CodexVersion => StatusSurfacePreviewItem::CodexVersion,
+            StatusLineItem::CutexVersion => StatusSurfacePreviewItem::CutexVersion,
             StatusLineItem::ContextWindowSize => StatusSurfacePreviewItem::ContextWindowSize,
             StatusLineItem::UsedTokens => StatusSurfacePreviewItem::UsedTokens,
             StatusLineItem::TotalInputTokens => StatusSurfacePreviewItem::TotalInputTokens,
@@ -361,11 +482,33 @@ impl StatusLineSetupView {
             on_activate: None,
         });
 
-        items.extend(preview_data.picker_items(
+        let mut picker_items = preview_data.picker_items(
             status_line_items,
             StatusLineItem::description,
             |item| Some(item.preview_item()),
-        ));
+        );
+        // Unstyled custom items stay hidden unless already configured; selected rows keep their
+        // configured order and unselected Cutex items lead the remaining list.
+        picker_items.retain(|row| {
+            row.enabled
+                || row.id.parse::<StatusLineItem>().map_or(true, |item| {
+                    !(crate::custom_status_items::is_custom(item)
+                        && crate::custom_status_items::style(item).is_none())
+                })
+        });
+        let first_unselected = picker_items
+            .iter()
+            .position(|row| !row.enabled)
+            .unwrap_or(picker_items.len());
+        picker_items[first_unselected..].sort_by_key(|row| !row.id.starts_with("cutex_"));
+        for row in &mut picker_items {
+            if let Ok(item) = row.id.parse::<StatusLineItem>()
+                && let Some(name) = Self::cutex_picker_name(item)
+            {
+                row.name = name.to_string();
+            }
+        }
+        items.extend(picker_items);
 
         Self {
             picker: MultiSelectPicker::builder(
@@ -376,19 +519,19 @@ impl StatusLineSetupView {
             .list_keymap(list_keymap)
             .items(items)
             .enable_ordering()
-            .on_preview_content(move |items| {
+            .on_preview_lines(move |items| {
                 let use_theme_colors = items
                     .iter()
-                    .any(|item| item.id == STATUS_LINE_USE_THEME_COLORS_ITEM_ID && item.enabled);
-                preview_data
-                    .status_line_for_items(
-                        items
-                            .iter()
-                            .filter(|item| item.enabled)
-                            .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
-                        use_theme_colors,
-                    )
-                    .map(Into::into)
+                    .find(|item| item.id == STATUS_LINE_USE_THEME_COLORS_ITEM_ID)
+                    .map(|item| item.enabled)
+                    .unwrap_or(use_theme_colors);
+                preview_data.status_lines_for_items(
+                    items
+                        .iter()
+                        .filter(|item| item.enabled)
+                        .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
+                    use_theme_colors,
+                )
             })
             .on_confirm(|ids, app_event| {
                 let use_theme_colors = ids
@@ -408,6 +551,36 @@ impl StatusLineSetupView {
             })
             .build(),
         }
+    }
+
+    /// Display names for Cutex status items in the picker; other items keep upstream names.
+    fn cutex_picker_name(item: StatusLineItem) -> Option<&'static str> {
+        Some(match item {
+            StatusLineItem::CutexCustomizedLimit => "C+ Customized Limit",
+            StatusLineItem::CutexCustomizedLimitBar => "C+ Customized Limit Bar",
+            StatusLineItem::CutexAgentName => "C+ Agent Name",
+            StatusLineItem::CutexContextRemaining => "C+ Context Remaining",
+            StatusLineItem::CutexFableLimitBar => "C+ Fable Limit Bar",
+            StatusLineItem::CutexSimpleFiveHourLimit => "C+ 5h Limit",
+            StatusLineItem::CutexAlignedProfile => "C+ Profile Aligned",
+            StatusLineItem::CutexFableLimit => "C+ Fable Limit",
+            StatusLineItem::CutexWorkdir => "C+ Working Directory",
+            StatusLineItem::CutexVersion => "C+ Cutex Version",
+            StatusLineItem::CutexFiveHourLimit => "C+ 5h Limit Bar",
+            StatusLineItem::CutexWeeklyLimit => "C+ Weekly Limit Bar",
+            StatusLineItem::CutexSimpleWeeklyLimit => "C+ Weekly Limit",
+            StatusLineItem::CutexWelcomeIndentation => "C+ Welcome Indentation",
+            StatusLineItem::CutexSpace2 => "C+ 2 Spaces",
+            StatusLineItem::CutexSpace4 => "C+ 4 Spaces",
+            StatusLineItem::CutexSpace6 => "C+ 6 Spaces",
+            StatusLineItem::CutexSpace8 => "C+ 8 Spaces",
+            StatusLineItem::CutexSpace10 => "C+ 10 Spaces",
+            StatusLineItem::CutexNewline => "C+ Newline",
+            StatusLineItem::CustomBonVoyage => "C+ Welcome",
+            StatusLineItem::CustomProfile => "C+ Profile",
+            StatusLineItem::Notification => "C+ Notification",
+            _ => return None,
+        })
     }
 }
 

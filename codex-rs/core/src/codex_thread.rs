@@ -243,7 +243,9 @@ pub struct BackgroundTerminalInfo {
 pub(crate) async fn resolve_client_turn_input(
     request: TurnInputRequest,
 ) -> CodexResult<TurnInputRequest<ResolvedUserInput>> {
+    let origin = request.start_origin();
     let input = match request.input {
+        TurnInput::ExternalInput => TurnInput::ExternalInput,
         TurnInput::UserInput { content, client_id } => TurnInput::UserInput {
             content: resolve_client_inputs(content).await?,
             client_id,
@@ -252,16 +254,32 @@ pub(crate) async fn resolve_client_turn_input(
         TurnInput::AnnotatedResponseItem(item) => TurnInput::AnnotatedResponseItem(item),
         TurnInput::InterAgentCommunication(message) => TurnInput::InterAgentCommunication(message),
     };
-    Ok(TurnInputRequest {
-        input,
-        user_item_uuid: request.user_item_uuid,
-        user_input_extension_data: request.user_input_extension_data,
-        thread_settings: request.thread_settings,
-        start: request.start,
-        additional_context: request.additional_context,
-        responsesapi_client_metadata: request.responsesapi_client_metadata,
-        trace: request.trace,
-    })
+    let mut owner_inputs = None;
+    if let Some(prefix) = request.owner_inputs {
+        let mut resolved = Vec::with_capacity(prefix.len());
+        for owner in prefix {
+            resolved.push(codex_protocol::turn_input::OwnerInput {
+                client_user_message_id: owner.client_user_message_id,
+                input: resolve_client_inputs(owner.input).await?,
+            });
+        }
+        owner_inputs = Some(resolved);
+    }
+    let mut resolved = TurnInputRequest::new(input);
+    if origin == codex_protocol::turn_input::TurnStartOrigin::Automatic {
+        resolved = resolved.automatic_start();
+    }
+    resolved.owner_inputs = owner_inputs;
+    resolved.owner_input_batch_admission = request.owner_input_batch_admission;
+    resolved.owner_carries = request.owner_carries;
+    resolved.user_item_uuid = request.user_item_uuid;
+    resolved.user_input_extension_data = request.user_input_extension_data;
+    resolved.thread_settings = request.thread_settings;
+    resolved.start = request.start;
+    resolved.additional_context = request.additional_context;
+    resolved.responsesapi_client_metadata = request.responsesapi_client_metadata;
+    resolved.trace = request.trace;
+    Ok(resolved)
 }
 
 /// Captures local media off the async executor. Inline inputs do not need a blocking task.
@@ -284,6 +302,53 @@ pub(crate) async fn resolve_client_inputs(
         Ok(tokio::task::spawn_blocking(resolve).await?)
     } else {
         Ok(resolve())
+    }
+}
+
+#[cfg(test)]
+mod owner_batch_resolution_tests {
+    use super::*;
+    use codex_protocol::turn_input::OwnerInput;
+    use codex_protocol::turn_input::TurnStartOrigin;
+
+    #[tokio::test]
+    async fn owner_batch_captures_prefix_media_before_queue_and_keeps_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefix.png");
+        std::fs::write(&path, b"prefix before queue").unwrap();
+        let receipt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut request = TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "carrier".into(),
+            text_elements: Vec::new(),
+        }])
+        .with_owner_inputs(Some(vec![OwnerInput {
+            client_user_message_id: "prefix-id".into(),
+            input: vec![UserInput::LocalImage {
+                path: path.clone(),
+                detail: None,
+            }],
+        }]))
+        .with_owner_input_batch_admission(Arc::clone(&receipt));
+        let uuid = uuid::Uuid::new_v4();
+        request.user_item_uuid = Some(uuid);
+        request
+            .user_input_extension_data
+            .insert("host".into(), serde_json::json!("carrier-only"));
+        let resolved = resolve_client_turn_input(request).await.unwrap();
+        std::fs::write(path, b"changed after queue").unwrap();
+        assert_eq!(resolved.start_origin(), TurnStartOrigin::Explicit);
+        assert_eq!(resolved.user_item_uuid, Some(uuid));
+        assert_eq!(resolved.user_input_extension_data["host"], "carrier-only");
+        assert!(Arc::ptr_eq(
+            resolved.owner_input_batch_admission.as_ref().unwrap(),
+            &receipt
+        ));
+        let prefix = resolved.owner_inputs.unwrap();
+        assert_eq!(prefix[0].client_user_message_id, "prefix-id");
+        let ResolvedUserInput::LocalImage { bytes, .. } = &prefix[0].input[0] else {
+            panic!("resolved local image")
+        };
+        assert_eq!(bytes.as_ref().unwrap().as_ref(), b"prefix before queue");
     }
 }
 
@@ -346,6 +411,15 @@ impl CodexThread {
             .time_provider
             .current_time(self.session.thread_id)
             .map_err(|error| CodexErr::Io(std::io::Error::other(error)))
+    }
+
+    /// Submit an explicit owner/client Stop, preserving queue ordering and trace.
+    /// Internal and parent cancellations must use ordinary `submit(Op::Interrupt)`.
+    pub async fn submit_owner_interrupt_with_trace(
+        &self,
+        trace: Option<W3cTraceContext>,
+    ) -> CodexResult<String> {
+        self.io.submit_owner_interrupt(trace).await
     }
 
     /// Returns the session telemetry handle for thread-scoped production instrumentation.
@@ -544,6 +618,18 @@ impl CodexThread {
         self.session
             .ensure_rollout_materialized(PersistContext::Standard)
             .await;
+    }
+
+    /// Materialize the live writer and publish pending metadata before reading history.
+    /// Success is a writer barrier, not an fsync or a model-context acknowledgement.
+    pub async fn persist(&self) -> ThreadStoreResult<()> {
+        let live_thread = self
+            .session
+            .live_thread()
+            .ok_or_else(|| ThreadStoreError::Internal {
+                message: "Session persistence is disabled".to_string(),
+            })?;
+        live_thread.persist_for_read().await
     }
 
     #[doc(hidden)]
@@ -747,6 +833,7 @@ impl CodexThread {
             .send(Box::new(Submission {
                 id: new_submission_id(),
                 op: Op::SuspendTurnAndShutdown { reply }.into(),
+                owner_stop: false,
                 turn_extension_init: None,
                 trace: current_span_w3c_trace_context(),
                 parent_turn_id: None,
@@ -763,6 +850,17 @@ impl CodexThread {
             self.io.session_loop_termination.clone().await;
         }
         Ok(outcome)
+    }
+
+    /// Native controller context for a bound turn, without creating an input
+    /// item or activating the runtime.
+    pub async fn register_turn_notice(
+        &self,
+        turn_id: &str,
+        notice_id: String,
+        text: String,
+    ) -> bool {
+        self.session.register_turn_notice(turn_id, notice_id, text).await
     }
 
     /// Steers only if `expected_turn_id` is still the active regular turn.
@@ -1096,6 +1194,15 @@ impl CodexThread {
     /// `thread/tokenUsage/updated` payload incomplete.
     pub async fn token_usage_info(&self) -> Option<TokenUsageInfo> {
         self.session.token_usage_info().await
+    }
+
+    /// Returns the authoritative auto-compact window count for presentation clients.
+    ///
+    /// Resume reconstruction either restores a persisted window number or falls back to
+    /// reconstructing it from compacted history, so this value remains useful when a client
+    /// attaches to an existing thread.
+    pub async fn auto_compact_window_number(&self) -> u64 {
+        self.session.auto_compact_window_number().await
     }
 
     /// Records a context fragment without creating a new user turn boundary.

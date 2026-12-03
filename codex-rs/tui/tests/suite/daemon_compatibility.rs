@@ -36,6 +36,21 @@ async fn incompatible_daemon_can_run_embedded_for_explicit_features() -> Result<
         std::fs::create_dir_all(socket.parent().unwrap())?;
         let listener = UnixListener::bind(socket.as_path())?;
         let initialize = InitializeResponse {
+            full_text_item_terminal: false,
+            external_input_version: None,
+            external_input_versions: None,
+            external_input_images_v1: None,
+            presentation_version: None,
+            external_input_deliveries: None,
+            external_input_control_version: None,
+            external_input_turn_notice: None,
+            external_input_stop_answer: None,
+            external_input_ordered_batch: None,
+            maintenance_admission_version: None,
+            maintenance_interrupt_version: None,
+            owner_input_carries: None,
+            owner_input_batch: None,
+            tool_gate_version: None,
             user_agent: "daemon-test/0.0.0".into(),
             codex_home: home.path().try_into()?,
             platform_family: std::env::consts::FAMILY.into(),

@@ -636,7 +636,9 @@ def _add_answer_display_fallback(out_path: Path) -> None:
         except ValidationError:
             return {**data, "moderated": True, "display": None}
 """
-    out_path.write_text(source.replace(header, header + "\n" + validator, 1))
+    out_path.write_text(
+        source.replace(header, header + "\n" + validator, 1), encoding="utf-8", newline="\n"
+    )
 
 
 def _preserve_inline_media_class_names(out_path: Path) -> None:
@@ -657,7 +659,7 @@ def _preserve_inline_media_class_names(out_path: Path) -> None:
             raise RuntimeError(f"Generated SDK already defines {stable_name}")
         source = re.sub(rf"\b{re.escape(generated_name)}\b", stable_name, source)
 
-    out_path.write_text(source)
+    out_path.write_text(source, encoding="utf-8", newline="\n")
 
 
 def _add_legacy_image_generation_thread_item_alias(out_path: Path) -> None:
@@ -673,7 +675,9 @@ def _add_legacy_image_generation_thread_item_alias(out_path: Path) -> None:
         class_end = len(source)
 
     alias = "\n\nImageGenerationThreadItem = ResultThreadItem\n"
-    out_path.write_text(source[:class_end] + alias + source[class_end:])
+    out_path.write_text(
+        source[:class_end] + alias + source[class_end:], encoding="utf-8", newline="\n"
+    )
 
 
 def _preserve_reasoning_effort_enum(out_path: Path) -> None:
@@ -708,7 +712,9 @@ def _preserve_reasoning_effort_enum(out_path: Path) -> None:
         member._value_ = value
         return member
 """
-    out_path.write_text(source[:class_start] + open_enum + source[class_end:])
+    out_path.write_text(
+        source[:class_start] + open_enum + source[class_end:], encoding="utf-8", newline="\n"
+    )
 
 
 def _preserve_thread_source_enum(out_path: Path) -> None:
@@ -735,7 +741,9 @@ def _preserve_thread_source_enum(out_path: Path) -> None:
         member._value_ = value
         return member
 """
-    out_path.write_text(source[:class_start] + open_enum + source[class_end:])
+    out_path.write_text(
+        source[:class_start] + open_enum + source[class_end:], encoding="utf-8", newline="\n"
+    )
 
 
 def _preserve_open_enum(out_path: Path, name: str, *, allow_empty: bool = False) -> None:
@@ -768,7 +776,9 @@ def _preserve_open_enum(out_path: Path, name: str, *, allow_empty: bool = False)
         member._value_ = value
         return member
 """
-    out_path.write_text(source[:class_start] + class_source + source[class_end:])
+    out_path.write_text(
+        source[:class_start] + class_source + source[class_end:], encoding="utf-8", newline="\n"
+    )
 
 
 def _notification_specs(schema_dir: Path) -> list[tuple[str, str]]:
@@ -905,7 +915,7 @@ def generate_notification_registry(schema_dir: Path) -> None:
         ]
     )
 
-    out.write_text("\n".join(lines))
+    out.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
 
 def _normalize_generated_timestamps(root: Path) -> None:
@@ -915,7 +925,7 @@ def _normalize_generated_timestamps(root: Path) -> None:
         content = py_file.read_text()
         normalized = timestamp_re.sub("#   timestamp: <normalized>", content)
         if normalized != content:
-            py_file.write_text(normalized)
+            py_file.write_text(normalized, encoding="utf-8", newline="\n")
 
 
 FIELD_ANNOTATION_OVERRIDES: dict[str, str] = {
@@ -1435,7 +1445,7 @@ def generate_public_api_flat_methods(*, format_output: bool = True) -> None:
         "AsyncThread.flat_methods",
         _render_thread_block(turn_start_fields, is_async=True),
     )
-    public_api_path.write_text(source)
+    public_api_path.write_text(source, encoding="utf-8", newline="\n")
     if format_output:
         run_python_module("ruff", ["format", str(public_api_path)], cwd=sdk_root())
 

@@ -220,33 +220,13 @@
 //!
 //! # Astra Sparkle Eligibility
 //!
-//! A confirmed new task can offer one flourish when it starts with Astra or the user switches to
-//! Astra through `/model` before entering ordinary prompt content. The draft tracks whether it is
-//! untouched, contains a recognized slash command, or is permanently dismissed. An eligible slash
-//! command keeps the opportunity while being typed, dispatched, or erased; a fresh Astra response
-//! can arm the effect while the command is still pending. Stars stay hidden until the composer is
-//! empty. Commands that insert draft content, ordinary typed, pasted, or restored drafts,
-//! attachments, and real work dismiss the opportunity even if that content is later cleared.
-//! Ordinary disconnected edits also dismiss it immediately, even when erased before rendering;
-//! a recognized command typed and erased offline still preserves the opportunity.
-//! Opening history search, typing or pasting its query, and canceling it with `Esc` or `Ctrl+C`
-//! temporarily hide an active field without restarting its deadline. Any buffered keys are
-//! integrated into the original draft without being classified again. A preview does not count
-//! as a draft until the user accepts a nonempty match.
-//! Toggling shortcut help on an empty composer also hides an active field until help closes,
-//! without restarting its deadline, and leaves an unused opportunity intact. A literal `?` is
-//! ordinary prompt content.
-//! Startup draft snapshots carry this distinction so erased ordinary input does not become
-//! untouched on handoff.
-//!
-//! Sparkle key and paste handling runs only for input routed to the composer; ordinary characters
-//! are observed before the paste-burst buffer can hide the first edit. An edit that flushes and
-//! erases a held slash also clears the tracked command. An empty main-composer `Esc`
-//! can stop the active flourish. Once shown, it fades out by 15 seconds; command entry, popups, and
-//! focus loss hide the field without restarting that deadline. Rendering runs after the textarea,
-//! placeholder, effort ignition, and voice strip, and draws only in eligible blank cells without
-//! overwriting the placeholder or normal cursor. Hidden frames do not schedule animation redraws;
-//! motion settings, the starfield preference, and true-color support also gate the effect.
+//! The sparkle follows the effective model, restoring the pre-0.156 experience: an Astra model
+//! keeps the composer starfield active, while switching to another model stops it. Draft input,
+//! submissions, restored history, and running work do not permanently dismiss it. Popups and
+//! shortcut overlays own their frames while open; closing them resumes the field. Rendering runs
+//! after the textarea, placeholder, effort ignition, and voice strip, and decorates only eligible
+//! blank cells without overwriting protected content or the normal cursor. Motion, starfield,
+//! and true-color settings still gate the effect, and hidden frames do not schedule redraws.
 //!
 //! # Large Paste Placeholders
 //!
@@ -822,6 +802,7 @@ impl ChatComposer {
                 goal_status_indicator: None,
                 ide_context_active: false,
                 status_line_value: None,
+                status_line_prefix: Vec::new(),
                 labeled_status_line: Default::default(),
                 status_line_area: std::cell::Cell::default(),
                 status_line_enabled: false,
@@ -4746,7 +4727,6 @@ impl ChatComposer {
             popup: popup_rect,
             footer: footer_rect,
         } = self.layout_with_options(area, options);
-        self.render_status_surface(status, buf, options);
         if self.popups.active.is_above_composer()
             && options.command_popup_placement != CommandPopupPlacement::Hidden
         {
@@ -4792,19 +4772,40 @@ impl ChatComposer {
             }
         }
         let transcript_hint_area = inset_footer_hint_area(footer_rect);
-        let passive = self.passive_hints(options);
-        let warning_notice = if !options.unfocused && passive.is_none() {
-            self.warning_notice_layout(transcript_hint_area, options)
+        let status_rows = self.footer.status_line_prefix.len() + 1;
+        let share_status_warning = !options.separate_status_line
+            && self.footer.status_line_enabled
+            && status_rows > 1
+            && usize::from(status.height) >= status_rows
+            && options.footer.is_none();
+        let passive_options = if share_status_warning {
+            ComposerRenderOptions {
+                warning_count: 0,
+                ..options
+            }
+        } else {
+            options
+        };
+        let passive = self.passive_hints(passive_options);
+        let warning_hint_area = if share_status_warning {
+            // The layout already insets the status rectangle.
+            status
+        } else {
+            transcript_hint_area
+        };
+        let warning_notice = if !options.unfocused && (passive.is_none() || share_status_warning) {
+            self.warning_notice_layout(warning_hint_area, options)
         } else {
             None
         };
         let warning_area = warning_notice.as_ref().map(|(area, _)| *area);
+        self.render_status_surface_with_warning(status, buf, options, warning_area);
         let mut painted_warning = warning_area;
         match (options.footer, passive) {
             _ if options.unfocused => {}
             (_, Some(hints)) => {
                 let hint_area = passive_hints::hint_area(footer_rect);
-                painted_warning = hints.render(hint_area, buf);
+                painted_warning = hints.render(hint_area, buf).or(warning_area);
             }
             (Some(footer), None) => {
                 self.render_transcript_footer(transcript_hint_area, buf, footer, warning_area);
@@ -5702,6 +5703,61 @@ mod tests {
             plugin_mention_foreground_color(&composer),
             Some(Color::Magenta)
         );
+    }
+
+    #[test]
+    fn cutex_two_rows_resize_and_hints_preserve_input() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let mut composer =
+            ChatComposer::new(true, AppEventSender::new(tx), true, "Ask".into(), false);
+        composer.set_status_line_enabled(true);
+        for width in [20, 40, 80, 120] {
+            composer.set_status_line_rows(vec![
+                Line::from("FIRST 中文").into(),
+                Line::from("SECOND").into(),
+            ]);
+            let area = Rect::new(0, 0, width, 7);
+            let mut buf = Buffer::empty(area);
+            composer.render(area, &mut buf);
+            let text = buf
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(text.contains("FIRST"));
+            assert!(text.contains("SECOND"));
+            for height in [3, 4, 5] {
+                let small = Rect::new(0, 0, width, height);
+                let mut buf = Buffer::empty(small);
+                composer.render(small, &mut buf);
+                assert!(composer.cursor_pos(small).is_some());
+            }
+            composer.set_status_line(Some(Line::from("ONLY").into()));
+            buf = Buffer::empty(area);
+            composer.render(area, &mut buf);
+            let text = buf
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(text.contains("ONLY"));
+            assert!(!text.contains("SECOND"));
+            composer.set_status_line_rows(vec![
+                Line::from("FIRST").into(),
+                Line::from("SECOND").into(),
+            ]);
+            composer.show_footer_flash(Line::from("FLASH"), Duration::from_secs(5));
+            buf = Buffer::empty(area);
+            composer.render(area, &mut buf);
+            let text = buf
+                .content
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(text.contains("FLASH"));
+            assert!(!text.contains("SECOND"));
+            composer.footer.flash = None;
+        }
     }
 
     #[test]

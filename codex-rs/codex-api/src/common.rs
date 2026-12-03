@@ -412,6 +412,11 @@ pub struct ResponsesApiRequest {
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Cutex fork: top-level base instructions, only for providers configured with
+    /// `capabilities.instructions_field = true`. `None` (the default) sends them as a
+    /// prefixed `developer` input message, as upstream does since 0.162.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     pub input: Vec<ResponseItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ResponsesApiTools>,
@@ -440,6 +445,7 @@ impl<'a> From<&'a ResponsesApiRequest> for ResponseCreateWsRequest<'a> {
     fn from(request: &'a ResponsesApiRequest) -> Self {
         Self {
             model: &request.model,
+            instructions: request.instructions.as_deref(),
             previous_response_id: None,
             input: &request.input,
             tool_results: Vec::new(),
@@ -471,6 +477,9 @@ pub struct ResponseCreateWsRequest<'a> {
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<&'a str>,
+    /// Cutex fork: see [`ResponsesApiRequest::instructions`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>,
     pub input: &'a [ResponseItem],

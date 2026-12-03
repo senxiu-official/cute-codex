@@ -115,7 +115,7 @@ type ActionCallback = Box<dyn Fn(&AppEventSender, KeyBinding) + Send + Sync>;
 
 /// Callback to generate an optional preview line based on current item states.
 /// Returns `None` to hide the preview area.
-type PreviewCallback = Box<dyn Fn(&[MultiSelectItem]) -> Option<StatusLine> + Send + Sync>;
+type PreviewCallback = Box<dyn Fn(&[MultiSelectItem]) -> Vec<StatusLine> + Send + Sync>;
 
 /// A single selectable item in the multi-select picker.
 ///
@@ -211,7 +211,7 @@ pub(crate) struct MultiSelectPicker {
     preview_builder: Option<PreviewCallback>,
 
     /// Cached preview line (updated on item changes).
-    preview_line: Option<StatusLine>,
+    preview_line: Vec<StatusLine>,
 
     /// Callback invoked when items change (toggle or reorder).
     on_change: Option<ChangeCallBack>,
@@ -504,7 +504,8 @@ impl MultiSelectPicker {
         self.preview_line = self
             .preview_builder
             .as_ref()
-            .and_then(|builder| builder(&self.items));
+            .map(|builder| builder(&self.items))
+            .unwrap_or_default();
     }
 
     /// Closes the picker without confirming, invoking the `on_cancel` callback.
@@ -611,7 +612,7 @@ impl Renderable for MultiSelectPicker {
     fn desired_height(&self, width: u16) -> u16 {
         let rows = self.build_rows();
         let rows_height = self.rows_height(&rows);
-        let preview_height = if self.preview_line.is_some() { 1 } else { 0 };
+        let preview_height = self.preview_line.len() as u16;
 
         let mut height = self.header.desired_height(width.saturating_sub(4));
         height = height.saturating_add(rows_height + 3);
@@ -624,7 +625,7 @@ impl Renderable for MultiSelectPicker {
         }
 
         // Reserve the footer line for the key-hint row.
-        let preview_height = if self.preview_line.is_some() { 1 } else { 0 };
+        let preview_height = self.preview_line.len() as u16;
         let hint_lines = self.footer_lines(area.width);
         let hint_height = hint_lines.len() as u16;
         let footer_height = hint_height + preview_height;
@@ -667,12 +668,26 @@ impl Renderable for MultiSelectPicker {
             picker_style::render_scroll_indicators(list_area, buf, rendered);
         }
 
-        let hint_area = if let Some(preview_line) = &self.preview_line {
-            let [preview_area, hint_area] =
-                Layout::vertical([Constraint::Length(1), Constraint::Length(hint_height)])
-                    .areas(footer_area);
+        let hint_area = if !self.preview_line.is_empty() {
+            let [preview_area, hint_area] = Layout::vertical([
+                Constraint::Length(self.preview_line.len() as u16),
+                Constraint::Length(hint_height),
+            ])
+            .areas(footer_area);
             let preview_area = preview_area.inset(Insets::vh(/*v*/ 0, /*h*/ 2));
-            preview_line.render(preview_area, buf, StatusLineFocus::Focused);
+            for (index, content) in self
+                .preview_line
+                .iter()
+                .take(preview_area.height as usize)
+                .enumerate()
+            {
+                let row = Rect {
+                    y: preview_area.y + index as u16,
+                    height: 1,
+                    ..preview_area
+                };
+                content.render(row, buf, StatusLineFocus::Focused);
+            }
             hint_area
         } else {
             footer_area
@@ -769,12 +784,18 @@ impl MultiSelectPickerBuilder {
     where
         F: Fn(&[MultiSelectItem]) -> Option<Line<'static>> + Send + Sync + 'static,
     {
-        self.on_preview_content(move |items| callback(items).map(StatusLine::from))
+        self.on_preview_lines(move |items| {
+            callback(items)
+                .into_iter()
+                .map(StatusLine::from)
+                .collect()
+        })
     }
 
-    pub(crate) fn on_preview_content(
+    /// Multi-line preview with the same clipping and ordering behavior as the original callback.
+    pub(crate) fn on_preview_lines(
         mut self,
-        callback: impl Fn(&[MultiSelectItem]) -> Option<StatusLine> + Send + Sync + 'static,
+        callback: impl Fn(&[MultiSelectItem]) -> Vec<StatusLine> + Send + Sync + 'static,
     ) -> Self {
         self.preview_builder = Some(Box::new(callback));
         self
@@ -872,7 +893,7 @@ impl MultiSelectPickerBuilder {
             search_query: String::new(),
             filtered_indices: Vec::new(),
             preview_builder: self.preview_builder,
-            preview_line: None,
+            preview_line: Vec::new(),
             on_change: self.on_change,
             on_confirm: self.on_confirm,
             on_cancel: self.on_cancel,

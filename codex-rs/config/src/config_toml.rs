@@ -47,6 +47,7 @@ use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::SandboxMode;
+use codex_protocol::config_types::ToolSchemaCompat;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchMode;
@@ -190,6 +191,18 @@ pub struct ConfigToml {
 
     /// Token usage threshold triggering auto-compaction of conversation history.
     pub model_auto_compact_token_limit: Option<i64>,
+
+    /// Opt in to per-model context and compaction settings taking precedence.
+    #[serde(default)]
+    pub model_context_settings_v1: bool,
+
+    /// Automatic compaction as a percentage of the resolved nominal window.
+    #[serde(
+        default,
+        deserialize_with = "codex_protocol::openai_models::deserialize_auto_compact_percent"
+    )]
+    #[schemars(range(min = 1, max = 100))]
+    pub model_auto_compact_percent: Option<u8>,
 
     /// Controls whether the auto-compaction limit applies to the full context or
     /// only to tokens after the carried prefix in the current compaction window.
@@ -362,6 +375,11 @@ pub struct ConfigToml {
     /// Resolved when each thread is loaded; request config overrides apply per thread.
     pub thread_unload_delay_secs: Option<u64>,
 
+    /// Automatically unload idle app-server threads after their last subscriber disconnects.
+    /// Defaults to true. Persistent hosts may disable this; explicit shutdown still works.
+    /// Changes require a server restart.
+    pub thread_unload_enabled: Option<bool>,
+
     /// Deprecated: ignored.
     #[schemars(skip)]
     pub js_repl_node_path: Option<AbsolutePathBuf>,
@@ -493,6 +511,22 @@ pub struct ConfigToml {
 
     /// Controls the web search tool mode: disabled, cached, indexed, or live.
     pub web_search: Option<WebSearchMode>,
+
+    /// Compatibility lowering of tool parameter schemas sent to the model:
+    /// `off` (default, unchanged) or `strict` (every `enum` gets one `type`
+    /// that all of its values share; for providers whose function
+    /// declarations refuse mixed, typeless or nullable enums).
+    pub tool_schema_compat: Option<ToolSchemaCompat>,
+
+    /// cute-codex: once more than this many generated images (image tool outputs with a saved
+    /// file) are still sent inline, put away all but the newest
+    /// `generated_image_history_keep` images at the next turn start; a put-away image is sent
+    /// as a short text placeholder naming its saved file. Unset: off.
+    pub generated_image_history_max_inline: Option<u64>,
+
+    /// cute-codex: how many of the newest images stay inline when generated images are put
+    /// away (default 5). Must be at least 1 and below `generated_image_history_max_inline`.
+    pub generated_image_history_keep: Option<u64>,
 
     /// Nested tools section for feature toggles
     pub tools: Option<ToolsToml>,

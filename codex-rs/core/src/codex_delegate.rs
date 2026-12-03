@@ -309,6 +309,7 @@ pub(crate) async fn run_codex_thread_one_shot(
                     .send(Box::new(Submission {
                         id: "shutdown".to_string(),
                         op: Op::Shutdown.into(),
+                        owner_stop: false,
                         turn_extension_init: None,
                         trace: None,
                         parent_turn_id: None,

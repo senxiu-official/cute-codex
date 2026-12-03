@@ -345,6 +345,7 @@ fn review_original(
             anyhow::bail!("evidence history was replaced");
         }
         RolloutItem::RetainedContext(RetainedContextEvent::AcceptedFileAudio { .. })
+        | RolloutItem::ExternalInput(_)
         | RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }

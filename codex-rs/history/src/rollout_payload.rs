@@ -22,6 +22,7 @@ use codex_protocol::ResponseItemIdAllocation;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::InternalChatMessageMetadataPassthrough;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
+use codex_protocol::permissions::FileSystemSandboxPolicyContext;
 use codex_protocol::permissions::RawFileSystemSandboxPolicy;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -37,6 +38,9 @@ const CODE_MODE_DELIVERY_UNAVAILABLE: &str = "The content of a confirmed assista
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum RolloutItemWire<'a> {
+    ExternalInput {
+        payload: Cow<'a, codex_protocol::external_input_record::Record>,
+    },
     SessionMeta {
         payload: Cow<'a, SessionMetaLine>,
     },
@@ -102,29 +106,50 @@ where
         .permission_profile
         .to_legacy_sandbox_policy(cwd)
         .unwrap_or_else(|_| {
-            let tmpdir_writable = std::env::var_os("TMPDIR")
+            // Rollout serialization must not probe executor-owned paths. In
+            // particular, a UNC root can block the writer and every flush.
+            let cwd_uri = context.cwd.clone().into();
+            let temporary_directories = std::env::var_os("TMPDIR")
                 .filter(|path| !path.is_empty())
                 .and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok())
-                .is_some_and(|path| file_system.can_write_local_path_with_cwd(path.as_path(), cwd));
-            let slash_tmp = std::path::Path::new("/tmp");
-            let slash_tmp_writable = slash_tmp.is_absolute()
-                && slash_tmp.is_dir()
-                && file_system.can_write_local_path_with_cwd(slash_tmp, cwd);
+                .map(Into::into)
+                .into_iter()
+                .collect::<Vec<_>>();
+            let paths = FileSystemSandboxPolicyContext {
+                cwd: &cwd_uri,
+                workspace_roots: std::slice::from_ref(&cwd_uri),
+                user_home_dir: None,
+                temporary_directories: Some(&temporary_directories),
+            };
+            let tmpdir_writable = temporary_directories
+                .iter()
+                .any(|path| file_system.can_write_path(path, &paths));
+            let slash_tmp_writable = AbsolutePathBuf::from_absolute_path("/tmp")
+                .ok()
+                .is_some_and(|path| file_system.can_write_path(&path.into(), &paths));
+            let mut writable_roots = file_system
+                .resolved_entries(&paths)
+                .into_iter()
+                .filter(|(path, access)| {
+                    access.can_write() && file_system.can_write_path(path, &paths)
+                })
+                .filter_map(|(path, _)| path.to_abs_path().ok())
+                .filter(|root| root != &context.cwd)
+                .collect::<Vec<_>>();
+            writable_roots.sort();
+            writable_roots.dedup();
             SandboxPolicy::WorkspaceWrite {
-                writable_roots: file_system
-                    .get_writable_roots_with_cwd(cwd)
-                    .into_iter()
-                    .map(|root| root.root)
-                    .filter(|root| root != &context.cwd)
-                    .collect(),
+                writable_roots,
                 network_access: network.is_enabled(),
                 exclude_tmpdir_env_var: !tmpdir_writable,
                 exclude_slash_tmp: !slash_tmp_writable,
             }
         });
-    let legacy_file_system =
-        FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(&sandbox_policy, cwd);
-    let file_system_sandbox_policy = (file_system != legacy_file_system)
+    // Rebuilding workspace metadata protections probes every writable root.
+    // Preserve the explicit policy instead of resolving those paths while writing.
+    let preserve_file_system = matches!(sandbox_policy, SandboxPolicy::WorkspaceWrite { .. })
+        || file_system != FileSystemSandboxPolicy::from(&sandbox_policy);
+    let file_system_sandbox_policy = preserve_file_system
         .then(|| file_system.try_into().ok())
         .flatten();
     Wire {
@@ -180,6 +205,9 @@ impl From<ItemPayload<'_, ResponseItem>> for ResponseItem {
 impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
     fn from(item: &'a RolloutItem) -> Self {
         match item {
+            RolloutItem::ExternalInput(payload) => Self::ExternalInput {
+                payload: Cow::Borrowed(payload),
+            },
             RolloutItem::SessionMeta(payload) => Self::SessionMeta {
                 payload: Cow::Borrowed(payload),
             },
@@ -283,6 +311,7 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
 impl From<RolloutItemWire<'_>> for RolloutItem {
     fn from(item: RolloutItemWire<'_>) -> Self {
         match item {
+            RolloutItemWire::ExternalInput { payload } => Self::ExternalInput(payload.into_owned()),
             RolloutItemWire::SessionMeta { payload } => {
                 Self::SessionMeta(Box::new(payload.into_owned()))
             }

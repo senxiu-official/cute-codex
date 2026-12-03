@@ -1,5 +1,8 @@
 //! Separate persistent transcript context from the composer's transient hint row.
 //! Measurement, rendering, and cursor placement share the same reserved status rectangle.
+//! Configured status rows retain their order and reserve a row each before hint/help expansion;
+//! clipping keeps the first row first. Inline multirow status shares its last row with warnings,
+//! and a footer flash replaces that last status row while retaining configured prefix rows.
 //! Shortcut help grows above the input, preserving status and close rows below it even when clipped.
 
 use super::*;
@@ -12,7 +15,10 @@ impl ChatComposer {
     }
 
     pub(crate) fn status_line_content(&self) -> Option<&StatusLine> {
-        self.footer.status_line_value.as_ref()
+        self.footer
+            .status_line_prefix
+            .first()
+            .or(self.footer.status_line_value.as_ref())
     }
 
     pub(super) fn mode_indicator_line(&self, show_cycle_hint: bool) -> Option<Line<'static>> {
@@ -39,18 +45,8 @@ impl ChatComposer {
     }
 
     pub(crate) fn set_status_line(&mut self, status_line: Option<StatusLine>) -> bool {
-        if self.footer.status_line_value == status_line {
-            return false;
-        }
-        if status_line
-            .as_ref()
-            .is_some_and(|status| status.as_native().is_none())
-        {
-            self.effort_status_line_transition = None;
-        }
-        *self.footer.labeled_status_line.get_mut() = None;
-        self.footer.status_line_value = status_line;
-        true
+        // A single status line replaces any configured prefix rows.
+        self.set_status_line_rows(status_line.into_iter().collect())
     }
 
     pub(crate) fn set_status_line_enabled(&mut self, enabled: bool) -> bool {
@@ -75,12 +71,29 @@ impl ChatComposer {
         options: ComposerRenderOptions<'_>,
     ) -> u16 {
         let focus = options.status_line_focus();
+        if bounds.width == 0 {
+            return 0;
+        }
+        // Configured prefix rows precede the final row, one row each; the final row keeps the
+        // upstream wrapping/extension measurement.
+        let prefix_height = if focus == StatusLineFocus::Focused && self.footer.status_line_enabled
+        {
+            u16::try_from(self.footer.status_line_prefix.len())
+                .unwrap_or(u16::MAX)
+                .min(bounds.height)
+        } else {
+            0
+        };
+        bounds.height = bounds.height.saturating_sub(prefix_height);
         if focus == StatusLineFocus::Focused && self.active_status_transition().is_some() {
             bounds.height = bounds.height.min(1);
         }
-        self.with_status_surface_content(focus, |status| {
-            status.map_or(0, |status| status.height(bounds))
-        })
+        let last_height = self.with_status_surface_content(focus, |status| {
+            status
+                .filter(|_| self.final_status_row_visible(options))
+                .map_or(0, |status| status.height(bounds))
+        });
+        prefix_height.saturating_add(last_height)
     }
 
     pub(super) fn hint_footer_props(&self) -> FooterProps {
@@ -88,6 +101,7 @@ impl ChatComposer {
         if props.status_line_enabled {
             props.status_line_enabled = false;
             props.status_line_value = None;
+            props.status_line_prefix.clear();
             props.active_agent_label = None;
         }
         props
@@ -101,10 +115,13 @@ impl ChatComposer {
         if !self.footer.status_line_enabled {
             return use_status(None);
         }
+        if focus == StatusLineFocus::Unfocused {
+            // Unfocused panes paint one configured row: the first one.
+            return use_status(self.status_line_content());
+        }
         let status = self.footer.status_line_value.as_ref();
         if status.is_some_and(|status| status.as_native().is_none())
             || self.footer.active_agent_label.is_none()
-            || focus == StatusLineFocus::Unfocused
         {
             return use_status(status);
         }
@@ -121,23 +138,58 @@ impl ChatComposer {
         use_status(labeled.as_ref())
     }
 
+    /// Inline multirow status lets a footer flash replace its final row while the configured
+    /// prefix rows stay visible.
+    fn final_status_row_visible(&self, options: ComposerRenderOptions<'_>) -> bool {
+        options.separate_status_line
+            || self.footer.status_line_prefix.is_empty()
+            || !self.footer.flash_visible()
+    }
+
     fn active_status_transition(&self) -> Option<&EffortStatusLineTransition> {
         self.effort_status_line_transition
             .as_ref()
+            .filter(|_| self.footer.status_line_prefix.is_empty())
             .filter(|transition| !transition.is_finished())
     }
 
+    #[cfg(test)]
     pub(super) fn render_status_surface(
         &self,
         area: Rect,
         buf: &mut Buffer,
         options: ComposerRenderOptions<'_>,
     ) {
+        self.render_status_surface_with_warning(area, buf, options, None);
+    }
+
+    pub(super) fn render_status_surface_with_warning(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        options: ComposerRenderOptions<'_>,
+        warning: Option<Rect>,
+    ) {
         self.footer.status_line_area.set(area);
         if area.is_empty() {
             return;
         }
         let focus = options.status_line_focus();
+        let mut area = area;
+        if focus == StatusLineFocus::Focused && self.footer.status_line_enabled {
+            for row in &self.footer.status_line_prefix {
+                if area.is_empty() {
+                    return;
+                }
+                row.render(Rect { height: 1, ..area }, buf, focus);
+                area.y = area.y.saturating_add(1);
+                area.height = area.height.saturating_sub(1);
+            }
+        }
+        let area = warning_notice::before_warning(area, warning);
+        if area.is_empty() || !self.final_status_row_visible(options) {
+            return;
+        }
         self.with_status_surface_content(focus, |status| {
             if focus == StatusLineFocus::Focused
                 && let Some(transition) = self.active_status_transition()

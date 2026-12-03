@@ -114,6 +114,9 @@ pub enum LunaSamplerError {
     /// The thread's provider or scoped credentials could not be resolved.
     #[error("could not resolve the Luna model provider: {0}")]
     Provider(#[source] CodexErr),
+    /// A persisted evidence image could not be restored exactly.
+    #[error("could not restore saved Guardian image: {0}")]
+    SavedImage(#[source] std::io::Error),
     /// The Responses request could not be opened or streamed.
     #[error("Luna Responses request failed: {0}")]
     Api(#[source] ApiError),
@@ -223,12 +226,15 @@ impl LunaSampler {
     fn execution(
         &self,
         request: &LunaSamplingRequest,
-        input: Vec<ResponseItem>,
+        mut input: Vec<ResponseItem>,
         auth_owner: Option<AuthOwner>,
-    ) -> execution::SamplingExecution {
+    ) -> Result<execution::SamplingExecution, LunaSamplerError> {
+        codex_protocol::saved_image::hydrate_response_items(&mut input)
+            .map_err(LunaSamplerError::SavedImage)?;
         let api_request = ResponsesApiRequest {
             request_country: Default::default(),
             model: MODEL.to_owned(),
+            instructions: None,
             input,
             tools: None,
             tool_choice: "none".to_owned(),
@@ -249,7 +255,7 @@ impl LunaSampler {
             client_metadata: None,
             access_programs: None,
         };
-        execution::SamplingExecution {
+        Ok(execution::SamplingExecution {
             auth_owner,
             cyber_access_program: codex_guardian_reviewer::guardian_cyber_access_program(
                 request
@@ -263,7 +269,7 @@ impl LunaSampler {
             parent_response_id: request.parent_response_id.clone(),
             parent_turn_id: request.parent_turn_id.clone(),
             root_turn_id: request.root_turn_id.clone(),
-        }
+        })
     }
 
     pub(super) fn max_input_tokens(&self) -> usize {
@@ -297,21 +303,26 @@ impl LunaSampler {
             .into_iter()
             .map(|envelope| (envelope.item, envelope.metadata))
             .unzip();
-        let mut execution = self.execution(&sampling, input, auth_owner);
+        // Hydration is a transport copy only: retained history keeps its small references.
+        let mut retained_input = input.clone();
+        let mut execution = match self.execution(&sampling, input, auth_owner) {
+            Ok(execution) => execution,
+            Err(error) => {
+                if let Some(ready) = completion.ready.take() {
+                    let _ = ready.send(Err(error));
+                }
+                return None;
+            }
+        };
         execution.request.include = vec!["reasoning.encrypted_content".to_owned()];
         let mut telemetry = telemetry::SamplingTelemetry::new(
             self.config.metrics.clone(),
             sampling.pending_score.clone(),
         );
         let result = execution.run(&mut completion, &mut telemetry).await;
-        execution
-            .request
-            .input
-            .extend(completion.finish(result, &mut telemetry)?);
+        retained_input.extend(completion.finish(result, &mut telemetry)?);
         Some(
-            execution
-                .request
-                .input
+            retained_input
                 .into_iter()
                 .zip(metadata.into_iter().chain(std::iter::repeat(None)))
                 .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })

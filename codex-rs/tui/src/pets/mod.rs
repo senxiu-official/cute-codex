@@ -370,7 +370,20 @@ mod tests {
         assert!(output.contains("a=d,d=I,i=49374,q=2;"));
         assert!(output.contains("\x1b[4;3H"));
         assert!(output.contains("a=T,t=f,f=100,c=4,r=2,q=2,i=49374,C=1;"));
-        assert!(!output.contains("cG5n"));
+        assert_eq!(output.matches("\x1b_Ga=T,").count(), 1);
+        let payload = output
+            .split_once("a=T,t=f,f=100,c=4,r=2,q=2,i=49374,C=1;")
+            .expect("local file transmission")
+            .1
+            .split_once("\x1b\\")
+            .expect("kitty command terminator")
+            .0;
+        let canonical = dir.path().join("frame.png").canonicalize().unwrap();
+        let expected = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            canonical.to_string_lossy().as_bytes(),
+        );
+        assert_eq!(payload, expected, "transmit the pathname, not image bytes");
         assert!(output.contains("\x1b8"));
     }
 

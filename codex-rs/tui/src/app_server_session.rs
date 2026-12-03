@@ -12,6 +12,7 @@ mod external_agent_config;
 pub(crate) mod fs;
 mod history;
 mod models;
+mod presentation;
 pub(crate) mod provider_selection;
 #[cfg(test)]
 #[path = "app_server_session/provider_selection_tests.rs"]
@@ -922,6 +923,13 @@ impl AppServerSession {
             .and_then(|client| client.codex_home(local_codex_home))
     }
 
+    /// Durable presentation version advertised by the live connection; picker views have none.
+    pub(crate) fn presentation_version(&self) -> Option<u32> {
+        self.connection_owner
+            .as_ref()
+            .and_then(AppServerClient::presentation_version)
+    }
+
     pub(crate) fn server_version(&self) -> Option<&str> {
         let Some(AppServerClient::Remote(client)) = &self.connection_owner else {
             return None;
@@ -1667,6 +1675,9 @@ impl AppServerSession {
             cwd,
         )
         .await?;
+        started.session.presentation_timeline = self
+            .presentation_timeline(started.session.thread_id)
+            .await?;
         if let Some(permissions) = selected_permissions {
             started.session.permission_profile = permissions;
         }
@@ -2042,6 +2053,7 @@ impl AppServerSession {
             .request_typed(ClientRequest::TurnSteer {
                 request_id,
                 params: TurnSteerParams {
+                    owner_carries: None,
                     thread_id: thread_id.to_string(),
                     client_user_message_id: Some(client_user_message_id),
                     input: items,
@@ -3317,6 +3329,7 @@ async fn thread_session_state_from_thread_response(
         ),
         thread_id,
         forked_from_id,
+        presentation_timeline: None,
         fork_parent_title: None,
         thread_name,
         model,

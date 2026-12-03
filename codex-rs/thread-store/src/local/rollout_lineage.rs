@@ -365,7 +365,40 @@ impl RolloutBounds {
     }
 }
 
+impl RolloutLineageSegment {
+    pub(super) async fn ensure_presentation_index(
+        &self,
+        store: &LocalThreadStore,
+    ) -> ThreadStoreResult<()> {
+        if super::thread_history::projection_state(store, self.rollout_id)
+            .await?
+            .is_none_or(|state| state.external_input_version < 4)
+        {
+            super::thread_history_materialization::materialize_to_sqlite(
+                store,
+                self.rollout_id,
+                &self.rollout_path,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 impl RolloutLineage {
+    /// Upgrade derived presentation rows only when a caller actually reads them.
+    /// Resolving lineage itself remains header-only, including for a compressed
+    /// ancestor whose body is damaged but whose bounds are still readable.
+    pub(super) async fn ensure_presentation_index(
+        &self,
+        store: &LocalThreadStore,
+    ) -> ThreadStoreResult<()> {
+        for segment in &self.segments {
+            segment.ensure_presentation_index(store).await?;
+        }
+        Ok(())
+    }
+
     /// Use the projected paths for named turn lookup, hiding history inherited by an attached child.
     pub(super) async fn for_history_page(&self) -> ThreadStoreResult<Cow<'_, Self>> {
         let Some(first) = self

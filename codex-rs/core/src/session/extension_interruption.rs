@@ -82,7 +82,7 @@ impl Session {
                 return;
             }
             self.mark_interrupted();
-            active.take()
+            self.take_active_turn_for_cleanup(&mut active)
         };
         // The caller may be inside the task that cancellation must join.
         let _ = reply.send(active_turn.is_some());

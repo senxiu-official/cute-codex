@@ -1230,6 +1230,37 @@ fn slash_popup_preserves_footer_and_selection_style() {
 }
 
 #[test]
+fn two_status_rows_survive_help_and_clipping_without_duplication() {
+    let mut composer = composer();
+    composer.set_status_line_rows(vec![
+        Line::from("agent first row").into(),
+        Line::from("quota second row").into(),
+    ]);
+    for help in [false, true] {
+        if help {
+            composer.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        }
+        for height in [None, Some(8)] {
+            let (text, cursor) = render_with_height(&composer, 80, None, height);
+            assert_eq!(text.matches("agent first row").count(), 1);
+            assert_eq!(text.matches("quota second row").count(), 1);
+            assert!(text.find("agent first row") < text.find("quota second row"));
+            assert!(cursor.is_some());
+        }
+    }
+    let area = Rect::new(0, 0, 40, 1);
+    let mut buf = Buffer::empty(area);
+    composer.render_status_surface(area, &mut buf, ComposerRenderOptions::default());
+    let text = buf
+        .content
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect::<String>();
+    assert!(text.contains("agent first row"));
+    assert!(!text.contains("quota second row"));
+}
+
+#[test]
 fn activity_shortcut_help_follows_runtime_binding() {
     let mut snapshots = Vec::new();
     for configured in [
@@ -1249,4 +1280,40 @@ fn activity_shortcut_help_follows_runtime_binding() {
         snapshots.push(format!("{configured}\n{text}"));
     }
     insta::assert_snapshot!(snapshots.join("\n---\n"));
+}
+
+#[test]
+fn explicit_prefix_rows_keep_cached_extension_height_and_clear_for_single_status() {
+    let mut composer = composer();
+    let extension = crate::ui_tree::UiTree(Some(crate::ui_tree::UiNode::String(
+        "extension body".to_string(),
+    )));
+    composer.set_status_line_rows(vec![Line::from("prefix row").into(), extension.into()]);
+    let options = ComposerRenderOptions::default();
+    let height = composer.status_surface_height(ratatui::layout::Size::new(30, 8), options);
+    assert_eq!(height, 2);
+    // The second measurement exercises the prepared extension's cached height.
+    assert_eq!(composer.status_surface_height(ratatui::layout::Size::new(30, 8), options), height);
+    let area = Rect::new(0, 0, 30, height);
+    let mut buffer = Buffer::empty(area);
+    composer.render_status_surface(area, &mut buffer, options);
+    let rendered: String = buffer
+        .content
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert_eq!(rendered.matches("prefix row").count(), 1);
+    assert_eq!(rendered.matches("extension body").count(), 1);
+
+    composer.set_status_line(Some(Line::from("single status").into()));
+    assert_eq!(composer.status_surface_height(ratatui::layout::Size::new(30, 8), options), 1);
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 30, 1));
+    composer.render_status_surface(buffer.area, &mut buffer, options);
+    let rendered: String = buffer
+        .content
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(rendered.contains("single status"));
+    assert!(!rendered.contains("prefix row"));
 }

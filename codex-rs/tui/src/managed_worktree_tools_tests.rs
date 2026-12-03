@@ -69,6 +69,7 @@ async fn creation_attaches_to_original_task_and_survives_service_restart_scenari
     app_test_support::MockResponsesConfig::new(&responses.uri()).write(home.path())?;
     let repository = home.path().join("project");
     fs::create_dir(&repository)?;
+    let repository = dunce::canonicalize(repository)?;
     git(&repository, &["init", "--initial-branch=main"]);
     git(&repository, &["config", "core.autocrlf", "false"]);
     fs::write(repository.join("tracked.txt"), "base\n")?;

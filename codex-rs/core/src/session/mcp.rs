@@ -1254,11 +1254,11 @@ async fn review_guardian_mcp_elicitation(
                 .approvals_reviewer
                 .can_set(&ApprovalsReviewer::AutoReview)
                 .is_err()
-            || crate::connectors::mcp_approvals_reviewer_from_layers(
+            || crate::connectors::mcp_approvals_reviewer_for_model(
                 &mcp_config.config_layer_stack,
                 requirements,
                 ApprovalsReviewer::AutoReview,
-                Some(review_context.model_info.slug.as_str()),
+                &review_context.model_info,
                 request.server_name.as_str(),
                 connector_id,
                 /*link_id*/ None,
@@ -1328,11 +1328,11 @@ async fn review_guardian_mcp_elicitation(
             Some(context) => context.requested_reviewer,
             None => session.mcp_requested_reviewer(&step_settings).await,
         };
-        let approvals_reviewer = crate::connectors::mcp_approvals_reviewer_from_layers(
+        let approvals_reviewer = crate::connectors::mcp_approvals_reviewer_for_model(
             &mcp_config.config_layer_stack,
             requirements,
             requested_reviewer,
-            Some(review_context.model_info.slug.as_str()),
+            &review_context.model_info,
             request.server_name.as_str(),
             connector_id,
             /*link_id*/ None,

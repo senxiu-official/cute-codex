@@ -796,6 +796,7 @@ pub(crate) async fn record_pending_input(
                     name,
                     namespace,
                     output: output.body,
+                    external_input_view: None,
                 });
                 sess.emit_turn_item_started(turn_context, &item).await;
                 sess.emit_turn_item_completed(turn_context, item).await;
@@ -839,9 +840,13 @@ pub(crate) async fn drain_async_hook_results(
         if before_user_prompt {
             record_additional_contexts(sess, turn_context, additional_contexts).await;
         } else if !additional_contexts.is_empty() {
-            let _ = sess
+            if let Err(items) = sess
                 .inject_hook_context_if_running(additional_context_messages(additional_contexts))
-                .await;
+                .await
+            {
+                sess.record_conversation_items(turn_context, turn_context.model_info(), &items)
+                    .await;
+            }
         }
 
         for entry in &result.run.entries {

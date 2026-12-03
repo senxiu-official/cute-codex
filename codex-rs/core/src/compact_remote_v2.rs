@@ -18,6 +18,7 @@ use crate::compact::CompactedHistoryMetadata;
 use crate::compact::CompactionAnalyticsAttempt;
 use crate::compact::CompactionAnalyticsDetails;
 use crate::compact::compaction_status_from_result;
+use crate::compact::retained_external_input;
 use crate::compact_model_fallback::record_model_fallback;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::compact_pending_input::MAX_RETAINED_AGENT_MESSAGE_TOKENS;
@@ -559,6 +560,7 @@ fn build_v2_compacted_history(
     prompt_input_metadata: Vec<Option<CodexHarnessMetadata>>,
     compaction_output: ResponseItem,
     features: &Features,
+    retained_external_inputs: &[ResponseItem],
     image_budget: RetainedImageBudget,
     audio_durations: &FileAudioDurations,
 ) -> (Vec<ResponseItemEnvelope>, usize) {
@@ -573,10 +575,23 @@ fn build_v2_compacted_history(
             &prompt_input,
         );
     let pending_sequence = crate::compact_pending_input::pending_mail_sequence(&prompt_input);
+    // Restore canonical external envelopes before the upstream retention selector.
+    let prompt_input = prompt_input
+        .into_iter()
+        .map(|mut envelope| {
+            if let Some(canonical) =
+                retained_external_input(&envelope.item, retained_external_inputs)
+            {
+                envelope.item = canonical.clone();
+            }
+            envelope
+        })
+        .collect::<Vec<_>>();
     let retained = select_retained_items(
         &prompt_input,
         |item| {
             is_retained_for_remote_compaction_v2(item, features)
+                || retained_external_input(&item.item, retained_external_inputs).is_some()
                 || pending_sequence.is_some_and(|first| is_retained_pending_mail(item, first))
         },
         RETAINED_MESSAGE_TOKEN_BUDGET,
@@ -926,6 +941,7 @@ mod tests {
     use crate::agent::host::AgentUsageAccounting;
     use crate::agent::host::AgentUsageReport;
     use crate::agent::host::UsageAccountingDecision;
+    use crate::compact::insert_initial_context_before_last_real_user_or_summary;
     use codex_protocol::models::ContentItem;
     use codex_protocol::models::ContentItemKind;
     use codex_protocol::models::InternalChatMessageMetadataPassthrough;
@@ -995,6 +1011,7 @@ mod tests {
             metadata,
             output,
             &Features::with_defaults(),
+            /*retained_external_inputs*/ &[],
             RetainedImageBudget::Disabled,
             &FileAudioDurations::default(),
         )
@@ -1083,6 +1100,108 @@ mod tests {
         );
     }
 
+    fn external_event(id: &str, text: &str) -> ResponseItem {
+        ResponseItem::FunctionCallOutput {
+            id: Some(codex_protocol::ResponseItemId::from_server(id.to_string())),
+            call_id: None,
+            name: Some("external_event".to_string()),
+            namespace: Some("external".to_string()),
+            output: codex_protocol::models::FunctionCallOutputPayload::from_text(text.to_string()),
+            internal_chat_message_metadata_passthrough: None,
+        }
+    }
+
+    #[test]
+    fn build_v2_compacted_history_keeps_current_turn_external_input() {
+        let old_user = message("user", "weeks-old owner request", /*phase*/ None);
+        let past_event = external_event("msg-past", "{\"text\":\"acknowledged earlier\"}");
+        let ask = external_event("msg-ask", "{\"type\":\"ask\",\"text\":\"current ask\"}");
+        let input = vec![
+            old_user.clone(),
+            past_event,
+            message("assistant", "ack", Some(MessagePhase::FinalAnswer)),
+            ask.clone(),
+            ResponseItem::FunctionCall {
+                id: None,
+                name: "shell_command".to_string(),
+                namespace: None,
+                arguments: "{}".to_string(),
+                call_id: "call_1".to_string(),
+                encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
+                internal_chat_message_metadata_passthrough: None,
+            },
+        ];
+        let output = ResponseItem::Compaction {
+            id: None,
+            encrypted_content: "new".to_string(),
+            internal_chat_message_metadata_passthrough: None,
+        };
+
+        let metadata = vec![None; input.len()];
+        let (history, _) = build_v2_compacted_history(
+            input,
+            metadata,
+            output.clone(),
+            &Features::with_defaults(),
+            std::slice::from_ref(&ask),
+            RetainedImageBudget::Disabled,
+            &FileAudioDurations::default(),
+        );
+        assert_eq!(
+            raw(history.clone()),
+            vec![old_user.clone(), ask.clone(), output.clone()]
+        );
+
+        // Initial context goes right above the ask, the model's latest real input.
+        let context = message("developer", "initial context", /*phase*/ None);
+        let installed = insert_initial_context_before_last_real_user_or_summary(
+            history,
+            vec![ResponseItemEnvelope::new(context.clone())],
+        );
+        assert_eq!(raw(installed), vec![old_user, context, ask, output]);
+    }
+
+    #[test]
+    fn build_v2_compacted_history_restores_trimmed_external_input_from_ledger() {
+        let ask = external_event("msg-ask", "{\"text\":\"full ask text\"}");
+        let trimmed = external_event("msg-ask", "{\"text\":\"full a…\"}");
+        let output = ResponseItem::Compaction {
+            id: None,
+            encrypted_content: "new".to_string(),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let (history, _) = build_v2_compacted_history(
+            vec![trimmed],
+            vec![None],
+            output.clone(),
+            &Features::with_defaults(),
+            std::slice::from_ref(&ask),
+            RetainedImageBudget::Disabled,
+            &FileAudioDurations::default(),
+        );
+        assert_eq!(raw(history), vec![ask, output]);
+    }
+
+    #[test]
+    fn build_v2_compacted_history_drops_external_input_outside_current_turn() {
+        let user = message("user", "user", /*phase*/ None);
+        let output = ResponseItem::Compaction {
+            id: None,
+            encrypted_content: "new".to_string(),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let (history, _) = build_without_metadata(
+            vec![
+                user.clone(),
+                external_event("msg-past", "{\"text\":\"past\"}"),
+            ],
+            output.clone(),
+        );
+        assert_eq!(raw(history), vec![user, output]);
+    }
+
     #[test]
     fn build_v2_compacted_history_preserves_retained_metadata_sidecar() {
         let retained = message("user", "keep", /*phase*/ None);
@@ -1126,6 +1245,7 @@ mod tests {
                 ],
                 output.clone(),
                 &features,
+                /*retained_external_inputs*/ &[],
                 RetainedImageBudget::Disabled,
                 &FileAudioDurations::default(),
             );

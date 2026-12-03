@@ -98,6 +98,27 @@ pub(crate) struct ComposerRenderOptions<'a> {
 }
 
 impl super::ChatComposer {
+    /// Sets configured status rows; the last row is the native status line and any earlier
+    /// row is a fork prefix row rendered above it. At most two rows are kept.
+    pub(crate) fn set_status_line_rows(&mut self, mut rows: Vec<StatusLine>) -> bool {
+        rows.truncate(2);
+        let value = rows.pop();
+        if self.footer.status_line_value == value && self.footer.status_line_prefix == rows {
+            return false;
+        }
+        if value
+            .iter()
+            .chain(rows.iter())
+            .any(|row| row.as_native().is_none())
+        {
+            self.effort_status_line_transition = None;
+        }
+        *self.footer.labeled_status_line.get_mut() = None;
+        self.footer.status_line_value = value;
+        self.footer.status_line_prefix = rows;
+        true
+    }
+
     pub(super) fn footer_props(&self) -> FooterProps {
         let mode = self.footer_mode();
         let is_wsl = {
@@ -120,6 +141,7 @@ impl super::ChatComposer {
             quit_shortcut_key: self.footer.quit_shortcut_key,
             collaboration_modes_enabled: self.collaboration_modes_enabled,
             is_wsl,
+            status_line_prefix: self.footer.status_line_prefix.clone(),
             status_line_value: self.footer.status_line_value.clone(),
             status_line_enabled: self.footer.status_line_enabled,
             key_hints: FooterKeyHints {
@@ -417,6 +439,8 @@ pub(super) struct FooterState {
     pub(super) goal_status_indicator: Option<GoalStatusIndicator>,
     pub(super) ide_context_active: bool,
     pub(super) status_line_value: Option<StatusLine>,
+    /// Configured status rows rendered above `status_line_value`, in order.
+    pub(super) status_line_prefix: Vec<StatusLine>,
     pub(super) labeled_status_line: std::cell::RefCell<Option<StatusLine>>,
     pub(super) status_line_area: std::cell::Cell<Rect>,
     pub(super) status_line_enabled: bool,

@@ -1,6 +1,6 @@
 //! Bounded image selection shared by Guardian consumers.
 //! Keeps source order and evicts oldest images using the existing count/byte caps.
-//! Byte caps cover inline URLs and file ID strings, not referenced file contents.
+//! Byte caps cover reconstructed inline URLs and file ID strings, without reading files.
 //! Consumers still choose source visibility and model-specific image detail.
 //! Continuations compare prepared image references against their own admitted history.
 //! Sync admission also applies prompt and model-window budgets.
@@ -122,10 +122,7 @@ impl TranscriptImages {
         let mut image_reference_bytes = 0usize;
         let mut omitted_bytes = 0usize;
         let mut include_image = |image: &ImageReference, detail: Option<ImageDetail>| {
-            let reference_bytes = match image {
-                ImageReference::Inline { image_url } => image_url.len(),
-                ImageReference::File { file_id } => file_id.len(),
-            };
+            let reference_bytes = crate::budget::image_reference_bytes(image);
             if reference_bytes > MAX_TRANSCRIPT_IMAGE_BYTES {
                 omitted_bytes = omitted_bytes.saturating_add(reference_bytes);
                 return;
@@ -136,10 +133,7 @@ impl TranscriptImages {
                 let Some(ContentItem::InputImage { image, .. }) = images.pop_front() else {
                     break;
                 };
-                let evicted_bytes = match image {
-                    ImageReference::Inline { image_url } => image_url.len(),
-                    ImageReference::File { file_id } => file_id.len(),
-                };
+                let evicted_bytes = crate::budget::image_reference_bytes(&image);
                 image_reference_bytes = image_reference_bytes.saturating_sub(evicted_bytes);
                 omitted_bytes = omitted_bytes.saturating_add(evicted_bytes);
             }
@@ -190,7 +184,8 @@ impl TranscriptImages {
             for image in input.node_repl_images {
                 match image {
                     ContentItem::InputImage {
-                        image: image @ ImageReference::Inline { .. },
+                        image:
+                            image @ (ImageReference::Inline { .. } | ImageReference::Saved { .. }),
                         detail,
                     } => include_image(image, *detail),
                     ContentItem::InputImage {

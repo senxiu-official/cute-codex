@@ -89,16 +89,14 @@ impl GuardianApprovalReviewer {
             },
             |config| config.policy_for_model(model.as_deref(), requirements),
         );
-        // Live mandatory restrictions may harden the turn's captured policy.
-        thread
-            .config()
-            .await
-            .config_layer_stack
-            .requirements()
-            .constrain_guardian_policy(
-                &mut policy,
-                model.as_ref().map(|model| model.slug.as_str()),
-            );
+        // Live mandatory restrictions may harden the turn's captured policy, including aliases.
+        let live_config = thread.config().await;
+        let live_requirements = live_config.config_layer_stack.requirements();
+        if let Some(model) = model.as_ref() {
+            live_requirements.constrain_guardian_policy_for_model_info(&mut policy, model);
+        } else {
+            live_requirements.constrain_guardian_policy(&mut policy, None);
+        }
         let mode = policy.review_mode(input.category);
         if mode != GuardianReviewMode::Adaptive {
             record_fast_decision(input.metrics.as_deref(), "deferred", "out_of_scope");

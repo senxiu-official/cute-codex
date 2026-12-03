@@ -153,6 +153,8 @@ pub struct GuardianReviewSessionReuseKey {
     model_provider: ModelProviderInfo,
     model_context_window: Option<i64>,
     model_auto_compact_token_limit: Option<i64>,
+    model_context_settings_v1: bool,
+    model_auto_compact_percent: Option<u8>,
     model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope,
     model_reasoning_effort: Option<ReasoningEffortConfig>,
     model_reasoning_summary: Option<ReasoningSummaryConfig>,
@@ -196,6 +198,8 @@ impl GuardianReviewSessionReuseKey {
             model_provider: spawn_config.model_provider.clone(),
             model_context_window: spawn_config.model_context_window,
             model_auto_compact_token_limit: spawn_config.model_auto_compact_token_limit,
+            model_context_settings_v1: spawn_config.model_context_settings_v1,
+            model_auto_compact_percent: spawn_config.model_auto_compact_percent,
             model_auto_compact_token_limit_scope: spawn_config.model_auto_compact_token_limit_scope,
             model_reasoning_effort: spawn_config.model_reasoning_effort.clone(),
             model_reasoning_summary: spawn_config.model_reasoning_summary,
@@ -950,5 +954,38 @@ impl GuardianReviewSession {
 
     pub(crate) async fn send_trunk_event_raw_for_test(&self, event: Event) {
         self.session.send_event_raw(event).await;
+    }
+}
+
+#[cfg(test)]
+mod saved_image_tests {
+    use codex_protocol::models::ImageReference;
+
+    #[test]
+    fn review_preparation_hydrates_saved_images_and_errors_instead_of_dropping_missing_evidence() {
+        const URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6V8AAAAASUVORK5CYII=";
+        let home = tempfile::tempdir().unwrap();
+        let saved = codex_protocol::saved_image::externalize(
+            URL,
+            &home.path().join("missing-original.png"),
+            home.path(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut prepared = saved.clone();
+        prepared = codex_protocol::saved_image::hydrate(&prepared).unwrap();
+        assert_eq!(
+            prepared,
+            ImageReference::Inline {
+                image_url: URL.into()
+            }
+        );
+        let ImageReference::Saved { saved_image } = &saved else {
+            unreachable!()
+        };
+        std::fs::write(&saved_image.saved_path, b"changed synthetic evidence").unwrap();
+        assert!(codex_protocol::saved_image::hydrate(&saved).is_err());
+        std::fs::remove_file(&saved_image.saved_path).unwrap();
+        assert!(codex_protocol::saved_image::hydrate(&saved).is_err());
     }
 }

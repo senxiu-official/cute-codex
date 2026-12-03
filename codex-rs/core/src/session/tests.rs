@@ -4014,6 +4014,7 @@ async fn start_new_context_window_persists_checkpoint_state(clear_tools: bool) {
         | RolloutItem::RetainedContext(_)
         | RolloutItem::SecurityRiskScore(_)
         | RolloutItem::TokenUsageRecord(_)
+        | RolloutItem::ExternalInput(_)
         | RolloutItem::RealtimeItem(_)
         | RolloutItem::EventMsg(_) => None,
     });
@@ -4119,6 +4120,7 @@ async fn record_initial_history_assigns_and_persists_id_for_forked_response_item
         | RolloutItem::RetainedContext(_)
         | RolloutItem::SecurityRiskScore(_)
         | RolloutItem::TokenUsageRecord(_)
+        | RolloutItem::ExternalInput(_)
         | RolloutItem::RealtimeItem(_)
         | RolloutItem::EventMsg(_) => None,
     });
@@ -4273,6 +4275,7 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
     let previous_model = "forked-rollout-model";
     let previous_context_item = TurnContextItem {
         turn_id: Some(turn_context.sub_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
@@ -4866,7 +4869,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
         .expect("thread should have rollout path")
 }
 
-async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
+pub(crate) async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
     let rollout_path = open_thread_persistence(session).await;
     session
         .ensure_rollout_materialized(PersistContext::Standard)
@@ -6159,6 +6162,7 @@ async fn standalone_settings_invalidate_continuation_before_delivering_acceptanc
     tx_sub
         .send(Box::new(Submission {
             id: "settings".into(),
+            owner_stop: false,
             turn_extension_init: None,
             op: Op::ThreadSettings {
                 thread_settings: ThreadSettingsOverrides::default(),
@@ -7061,6 +7065,12 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     };
 
     let session = Session {
+        external_input: Mutex::new(None),
+        maintenance_input: Mutex::new(()),
+        maintenance_execution: Arc::new(Default::default()),
+        owner_batch_uncertain: Mutex::new(false),
+        tool_gate: Default::default(),
+        presentation: Mutex::new(()),
         thread_id,
         item_id_generator,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
@@ -8314,6 +8324,7 @@ fn submission_dispatch_span_prefers_submission_trace_context() {
     };
     let dispatch_span = ambient_span.in_scope(|| {
         submission_dispatch_span(&Submission {
+            owner_stop: false,
             turn_extension_init: None,
             id: "sub-1".into(),
             op: Op::Interrupt.into(),
@@ -8337,6 +8348,7 @@ fn submission_dispatch_span_uses_debug_for_realtime_audio() {
     let _trace_test_context = install_test_tracing("codex-core-tests");
 
     let dispatch_span = submission_dispatch_span(&Submission {
+        owner_stop: false,
         turn_extension_init: None,
         id: "sub-1".into(),
         op: Op::RealtimeConversationAudio(ConversationAudioParams {
@@ -8709,6 +8721,7 @@ async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
             .await;
 
     let dispatch_span = submission_dispatch_span(&Submission {
+        owner_stop: false,
         turn_extension_init: None,
         id: "sub-1".into(),
         op: Op::Interrupt.into(),
@@ -9418,6 +9431,12 @@ where
     };
 
     let session = Arc::new(Session {
+        external_input: Mutex::new(None),
+        maintenance_input: Mutex::new(()),
+        maintenance_execution: Arc::new(Default::default()),
+        owner_batch_uncertain: Mutex::new(false),
+        tool_gate: Default::default(),
+        presentation: Mutex::new(()),
         thread_id,
         item_id_generator,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
@@ -13764,4 +13783,41 @@ async fn rejected_mcp_refresh_then_corrected_user_config_blocks_ordinary_replace
             .is_some_and(|server| server.enabled),
         "rejection must not permit same-name ordinary-auth replacement in this session"
     );
+}
+
+#[tokio::test]
+async fn model_context_v1_unknown_budget_recovers_after_context_exhaustion() {
+    use codex_protocol::config_types::AutoCompactTokenLimitScope;
+    for scope in [
+        AutoCompactTokenLimitScope::Total,
+        AutoCompactTokenLimitScope::BodyAfterPrefix,
+    ] {
+        let (session, mut turn) = make_session_and_context().await;
+        let config = Arc::make_mut(&mut turn.config);
+        config.model_context_settings_v1 = true;
+        config.model_auto_compact_token_limit_scope = scope;
+        update_turn_settings_for_test(&mut turn, |settings| {
+            let model = Arc::make_mut(&mut settings.model_info);
+            model.context_window = None;
+            model.max_context_window = None;
+            model.auto_compact_token_limit = None;
+            model.auto_compact_percent = None;
+            model.runtime_context_window_fallback = Some(272_000);
+        });
+        session.set_total_tokens_full(&turn).await;
+        let status = super::context_window::context_window_token_status(&session, &turn).await;
+        assert!(status.token_limit_reached, "{scope:?}");
+        assert_eq!(status.auto_compact_scope_limit, Some(244_800));
+        assert_eq!(turn.model_context_window(), None);
+        assert_eq!(
+            session
+                .state
+                .lock()
+                .await
+                .token_info()
+                .unwrap()
+                .model_context_window,
+            None
+        );
+    }
 }

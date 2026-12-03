@@ -231,7 +231,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
             .push(ResponseItem::CompactionTrigger {});
         // A retry can edit its input while the worker still holds this attempt's snapshot.
         let trace_prompt = Arc::clone(&prompt);
-        let trace_model = model_info.slug.clone();
+        let trace_model = model_info.request_model().to_owned();
         let trace_attempt = compaction_trace.start_attempt(move || {
             serde_json::json!({
                 "model": trace_model,

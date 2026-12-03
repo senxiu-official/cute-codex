@@ -121,6 +121,7 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
+use codex_protocol::config_types::ToolSchemaCompat;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchConfig;
@@ -673,6 +674,8 @@ pub struct Config {
 
     /// Token usage threshold triggering auto-compaction of conversation history.
     pub model_auto_compact_token_limit: Option<i64>,
+    pub model_context_settings_v1: bool,
+    pub model_auto_compact_percent: Option<u8>,
 
     /// Controls whether `model_auto_compact_token_limit` applies to the full
     /// active context or only tokens after the carried compaction-window prefix.
@@ -1109,6 +1112,14 @@ pub struct Config {
     /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
     pub model_verbosity: Option<Verbosity>,
 
+    /// Compatibility lowering applied to tool parameter schemas right before
+    /// they are serialized into a model request (`tool_schema_compat`).
+    pub tool_schema_compat: ToolSchemaCompat,
+
+    /// cute-codex: put generated images away from model requests in batches
+    /// (`generated_image_history_max_inline` / `generated_image_history_keep`). `None`: off.
+    pub generated_image_history: Option<GeneratedImageHistory>,
+
     /// Base URL for requests to ChatGPT (as opposed to the OpenAI API).
     pub chatgpt_base_url: String,
 
@@ -1188,6 +1199,9 @@ pub struct Config {
 
     /// Idle timeout for unsubscribed app-server threads.
     pub thread_unload_delay: Duration,
+
+    /// Whether subscriber loss can automatically unload an idle app-server thread.
+    pub thread_unload_enabled: bool,
 
     /// Compatibility-only settings retained for legacy `ghost_snapshot`
     /// config loading.
@@ -1844,10 +1858,31 @@ impl Config {
         workspace_roots
     }
 
+    pub fn legacy_context_window_override(&self) -> Option<i64> {
+        if self.model_context_settings_v1 {
+            None
+        } else {
+            self.model_context_window
+        }
+    }
+
+    pub fn guardian_input_token_limit(
+        &self,
+        model: &codex_protocol::openai_models::CatalogModel,
+    ) -> usize {
+        if self.model_context_settings_v1 {
+            codex_guardian_context::resolved_input_token_limit(model)
+        } else {
+            codex_guardian_context::effective_input_token_limit(model, self.model_context_window)
+        }
+    }
+
     pub fn to_models_manager_config(&self) -> ModelsManagerConfig {
         ModelsManagerConfig {
             model_context_window: self.model_context_window,
             model_auto_compact_token_limit: self.model_auto_compact_token_limit,
+            model_context_settings_v1: self.model_context_settings_v1,
+            model_auto_compact_percent: self.model_auto_compact_percent,
             tool_output_token_limit: self.tool_output_token_limit,
             base_instructions: self.base_instructions.clone().filter(|_| {
                 !matches!(
@@ -2474,6 +2509,39 @@ fn constrain_mcp_servers(
     Constrained::normalized(mcp_servers, move |mut servers| {
         filter_mcp_servers_by_requirements(&mut servers, mcp_requirements.as_ref());
         servers
+    })
+}
+
+/// cute-codex: batch rule for generated images in model requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratedImageHistory {
+    /// Put images away once more than this many generated images are still inline.
+    pub max_inline: usize,
+    /// How many of the newest images stay inline when that happens.
+    pub keep: usize,
+}
+
+pub(crate) const DEFAULT_GENERATED_IMAGE_HISTORY_KEEP: u64 = 5;
+
+/// Off unless `max_inline` is set; an invalid pair turns the feature off with a warning.
+pub(crate) fn resolve_generated_image_history(
+    max_inline: Option<u64>,
+    keep: Option<u64>,
+    startup_warnings: &mut Vec<String>,
+) -> Option<GeneratedImageHistory> {
+    let max_inline = max_inline?;
+    let keep = keep.unwrap_or(DEFAULT_GENERATED_IMAGE_HISTORY_KEEP);
+    if keep == 0 || max_inline <= keep {
+        let message = format!(
+            "Ignoring `generated_image_history_max_inline = {max_inline}` with `generated_image_history_keep = {keep}`: keep must be at least 1 and below max_inline. Generated images stay inline."
+        );
+        tracing::warn!("{message}");
+        startup_warnings.push(message);
+        return None;
+    }
+    Some(GeneratedImageHistory {
+        max_inline: usize::try_from(max_inline).unwrap_or(usize::MAX),
+        keep: usize::try_from(keep).unwrap_or(usize::MAX),
     })
 }
 
@@ -3506,6 +3574,10 @@ impl Config {
                 )
             })?;
         }
+        if cfg.model_auto_compact_percent.is_some() && cfg.model_auto_compact_token_limit.is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "cannot set both model_auto_compact_percent and model_auto_compact_token_limit"));
+        }
         if cfg.model_post_turn_compact_threshold_percent.is_some_and(|percent| percent > 100) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -4235,6 +4307,11 @@ impl Config {
                 std::io::Error::new(std::io::ErrorKind::NotFound, message)
             })?
             .clone();
+        // Cutex fork: tool subprocesses and shell snapshots never inherit the active provider's
+        // API key variable, even through `shell_environment_policy.set`.
+        if let Some(env_key) = model_provider.env_key.as_deref() {
+            codex_protocol::shell_environment::register_non_inheritable_env_var(env_key);
+        }
 
         let shell_environment_policy = ShellEnvironmentPolicy::from(cfg.shell_environment_policy);
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
@@ -4732,6 +4809,11 @@ impl Config {
         )
         .map_err(std::io::Error::from)?;
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
+        let generated_image_history = resolve_generated_image_history(
+            cfg.generated_image_history_max_inline,
+            cfg.generated_image_history_keep,
+            &mut startup_warnings,
+        );
         let mut config = Self {
             plugins: cfg.plugins,
             prefer_mxc,
@@ -4741,6 +4823,8 @@ impl Config {
             review_model,
             model_context_window: cfg.model_context_window,
             model_auto_compact_token_limit: cfg.model_auto_compact_token_limit,
+            model_context_settings_v1: cfg.model_context_settings_v1,
+            model_auto_compact_percent: cfg.model_auto_compact_percent,
             model_auto_compact_token_limit_scope: cfg
                 .model_auto_compact_token_limit_scope
                 .unwrap_or_default(),
@@ -4899,6 +4983,8 @@ impl Config {
             model_reasoning_summary: cfg.model_reasoning_summary,
             model_catalog,
             model_verbosity: cfg.model_verbosity,
+            tool_schema_compat: cfg.tool_schema_compat.unwrap_or_default(),
+            generated_image_history,
             chatgpt_base_url_is_explicit,
             chatgpt_base_url: cfg
                 .chatgpt_base_url
@@ -4943,6 +5029,7 @@ impl Config {
             code_mode,
             background_terminal_max_timeout,
             thread_unload_delay,
+            thread_unload_enabled: cfg.thread_unload_enabled.unwrap_or(true),
             ghost_snapshot,
             multi_agent_v2,
             token_budget,

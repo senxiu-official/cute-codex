@@ -55,6 +55,7 @@ struct RemoteModelResponse {
 fn remote_model(slug: &str) -> ModelInfo {
     ModelInfo {
         visibility: ModelVisibility::List,
+        request_model: None,
         ..model_info_from_slug(slug)
     }
 }

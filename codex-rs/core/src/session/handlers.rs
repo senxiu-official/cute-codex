@@ -62,7 +62,7 @@ use tracing::info;
 use tracing::warn;
 
 pub async fn interrupt(sess: &Arc<Session>) {
-    sess.interrupt_task(sess.active_turn.lock().await).await;
+    sess.interrupt_task_with_external_gate().await;
 }
 
 pub async fn clean_background_terminals(sess: &Arc<Session>) {
@@ -227,16 +227,16 @@ impl Session {
     }
 }
 
-async fn cancel_patch_approval(sess: &Arc<Session>, id: &str, expected_turn_id: Option<&str>) {
+pub(super) async fn cancel_patch_approval(
+    sess: &Arc<Session>,
+    id: &str,
+    expected_turn_id: Option<&str>,
+) {
     let Some((pending, _)) = sess.take_pending_approval(id, expected_turn_id).await else {
         return;
     };
-    sess.abort_turn_if_active(
-        &pending.turn_id,
-        TurnAbortReason::Interrupted,
-        /*error*/ None,
-    )
-    .await;
+    sess.interrupt_turn_closing_external_input(&pending.turn_id)
+        .await;
     let _ = pending.sender.send(ReviewDecision::Abort);
 }
 
@@ -637,7 +637,11 @@ pub(super) async fn submission_loop(
             };
             match op {
                 Op::Interrupt => {
-                    interrupt(&sess).await;
+                    if sub.owner_stop {
+                        sess.interrupt_task_from_owner().await;
+                    } else {
+                        interrupt(&sess).await;
+                    }
                     false
                 }
                 Op::InterruptAgent => {

@@ -94,6 +94,10 @@ pub struct LinuxSandboxCommand {
     #[arg(long = "apply-seccomp-then-exec", hide = true, default_value_t = false)]
     pub apply_seccomp_then_exec: bool,
 
+    /// Private pidfd for the outer launcher; never inherited by the workload.
+    #[arg(long, hide = true)]
+    launcher_pidfd: Option<std::os::fd::RawFd>,
+
     /// Effective managed-network policy prepared for this command launch.
     #[arg(
         long,
@@ -150,6 +154,7 @@ pub fn run_main() -> ! {
         permission_profile,
         use_legacy_landlock,
         apply_seccomp_then_exec,
+        launcher_pidfd,
         managed_network,
         proxy_route_spec,
         transparent_tcp,
@@ -159,6 +164,9 @@ pub fn run_main() -> ! {
         inherit_pid_namespace,
         command,
     } = LinuxSandboxCommand::parse();
+    if launcher_pidfd.is_some() && (!apply_seccomp_then_exec || inherit_pid_namespace) {
+        panic!("launcher pidfd requires the isolated inner sandbox stage");
+    }
     let allow_network_for_proxy = managed_network.is_some();
     let routing = if transparent_tcp {
         ProxyRouting::TransparentTcp
@@ -189,6 +197,7 @@ pub fn run_main() -> ! {
     // Inner stage: apply seccomp/no_new_privs after bubblewrap has already
     // established the filesystem view.
     if apply_seccomp_then_exec {
+        let launcher_lifetime = launcher_pidfd.map(receive_launcher_pidfd);
         if let Err(err) = crate::fd_mount::verify_fd_mounts(&verify_fd_mounts) {
             panic!("failed to verify descriptor-backed bubblewrap mount: {err}");
         }
@@ -239,6 +248,8 @@ pub fn run_main() -> ! {
         }
 
         if command_pid == 0 {
+            // The command must not acquire a handle to a process outside its namespace.
+            drop(launcher_lifetime);
             if transparent_tcp && inherit_pid_namespace {
                 kill_on_parent_death(supervisor_pid);
             }
@@ -251,6 +262,11 @@ pub fn run_main() -> ! {
             reset_forwarded_signal_handlers_to_default();
             signal_mask.restore();
             exec_or_panic(command);
+        }
+
+        if let Some(launcher_lifetime) = launcher_lifetime {
+            // Start threads only after the single-threaded workload fork.
+            watch_launcher_lifetime(launcher_lifetime);
         }
 
         if inherit_pid_namespace && let Some((relay, reader)) = transport {
@@ -480,6 +496,11 @@ fn run_bwrap_with_proc_fallback(
     inner: Vec<String>,
     proxy_bridges: Vec<HostProxyBridge>,
 ) -> ! {
+    // Check before namespace/proxy setup so unsupported hosts get the actual cause.
+    // Reopen after supervisor forks to bind the process that really execs bubblewrap.
+    if !options.inherit_pid_namespace {
+        drop(require_launcher_pidfd());
+    }
     let transparent_tcp = options.network_mode == BwrapNetworkMode::PreparedProxy;
     let command_cwd = command_cwd.unwrap_or(sandbox_policy_cwd);
 
@@ -535,6 +556,22 @@ fn run_bwrap_with_proc_fallback(
             sandbox_policy_cwd,
         )
         .unwrap_or_else(|err| panic!("failed to prepare transparent TCP namespace: {err}"));
+    }
+    if !options.inherit_pid_namespace {
+        // A pidfd survives exec and cannot be confused with a recycled PID. Some
+        // bubblewrap versions lose PDEATHSIG when --as-pid-1 execs the inner helper.
+        let fd = crate::proxy_lifecycle::move_fd_above_stdio(require_launcher_pidfd())
+            .unwrap_or_else(|err| panic!("failed to retain launcher pidfd: {err}"));
+        let separator = bwrap_args
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("bubblewrap inner command separator");
+        bwrap_args.args.insert(
+            separator + 2,
+            format!("--launcher-pidfd={}", fd.as_raw_fd()),
+        );
+        bwrap_args.preserved_files.push(File::from(fd));
     }
     apply_inner_command_argv0(&mut bwrap_args.args);
     exec_bwrap(bwrap_args.args, bwrap_args.preserved_files, transparent_tcp);
@@ -777,6 +814,76 @@ impl ForwardedSignalMask {
             }
         }
     }
+}
+
+fn require_launcher_pidfd() -> std::os::fd::OwnedFd {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        let cause = match error.raw_os_error() {
+            Some(libc::ENOSYS) => {
+                "pidfd_open is unavailable: Linux 5.3 or newer is required; a container seccomp profile may also hide the syscall"
+            }
+            Some(libc::EPERM | libc::EACCES) => {
+                "pidfd_open is blocked by host policy (for example an older Docker seccomp profile)"
+            }
+            _ => "pidfd_open failed",
+        };
+        eprintln!(
+            "Linux sandbox startup refused: {cause}: {error}. No command was started; isolated process cleanup requires pidfd_open."
+        );
+        std::process::exit(1);
+    }
+    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) }
+}
+
+fn receive_launcher_pidfd(fd: std::os::fd::RawFd) -> File {
+    if fd <= libc::STDERR_FILENO || unsafe { libc::getpid() } != 1 {
+        panic!("invalid isolated launcher pidfd");
+    }
+    // The workload must not recover the outer pidfd through /proc/1/fd or ptrace.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } < 0 {
+        panic!(
+            "failed to protect namespace reaper: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // The trusted outer stage transferred ownership across exec. CLOEXEC is an
+    // additional fence; the workload fork explicitly drops its copy as well.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        panic!(
+            "invalid launcher pidfd: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    file
+}
+
+fn watch_launcher_lifetime(launcher: File) {
+    std::thread::Builder::new()
+        .name("sandbox-launcher-lifetime".into())
+        .spawn(move || {
+            let mut descriptor = libc::pollfd {
+                fd: launcher.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let result = unsafe { libc::poll(&mut descriptor, 1, -1) };
+                if result < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                if result != 0 {
+                    // Exiting namespace PID 1 also kills descendants that changed
+                    // process groups. Do not run destructors from this watcher.
+                    unsafe { libc::_exit(128 + libc::SIGKILL) };
+                }
+            }
+        })
+        .unwrap_or_else(|err| panic!("failed to watch sandbox launcher: {err}"));
 }
 
 fn kill_on_parent_death(parent_pid: libc::pid_t) {

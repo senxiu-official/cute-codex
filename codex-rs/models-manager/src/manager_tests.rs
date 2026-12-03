@@ -41,6 +41,9 @@ mod cache_identity_tests;
 #[path = "model_info_overrides_tests.rs"]
 mod model_info_overrides_tests;
 
+#[path = "model_variant_tests.rs"]
+mod model_variant_tests;
+
 #[path = "catalog_origin_tests.rs"]
 mod catalog_origin_tests;
 

@@ -13,7 +13,7 @@ Follow the [Cutex install guide](https://github.com/senxiu-official/cutex-deskto
 Choose the Native version specified for your cutex release.
 
 [GitHub Releases](https://github.com/senxiu-official/cute-codex/releases) carry signed Native
-archives for Linux x64 and Windows x64 in the first batch. The Apple silicon archive is coming shortly. Each archive includes `codex`,
+archives for Linux x64 and Windows x64 in the first batch. On macOS, Cutex Desktop connects to a compatible remote host running cutex. The local macOS backend and Native runtime will be available after the fix. Each archive includes `codex`,
 `codex-app-server`, `codex-code-mode-host`, `codex-exec-server` and the app-server protocol schema.
 Verify each archive with its minisign signature using the key in the install guide.
 

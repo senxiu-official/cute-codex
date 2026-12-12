@@ -13,6 +13,7 @@ mod config;
 mod diagnostics;
 mod environment;
 mod experimental_feature;
+mod external_input;
 mod feedback;
 mod fs;
 mod gcp;
@@ -93,3 +94,11 @@ pub use windows_sandbox::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod owner_input_batch_tests;
+
+pub use external_input::*;
+
+mod presentation;
+pub use presentation::*;

@@ -155,6 +155,7 @@ async fn cancellation_preserves_unused_sockets_and_backpressured_completion() ->
             Vec::new(),
             /*auth_owner*/ None,
         )
+        .expect("empty image evidence builds")
         .request;
     // Cancel before this current-thread runtime can dispatch, then reuse its only socket.
     let stream = lease.stream_request(&request).await?;

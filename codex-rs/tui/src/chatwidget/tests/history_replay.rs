@@ -344,6 +344,7 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
         id: "delegation-1".to_string(),
         name: "send_message_to_thread".to_string(),
         namespace: Some("codex_tui".to_string()),
+        external_input_view: None,
         output: FunctionCallOutputBody::Text(
             concat!(
                 "<codex_delegation>\n  <source_thread_id>source-task</source_thread_id>\n  <input>",

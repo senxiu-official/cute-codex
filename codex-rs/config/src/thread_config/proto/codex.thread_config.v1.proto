@@ -59,6 +59,8 @@ message ModelProvider {
 
 message ModelProviderCapabilities {
   optional bool cyber_access_programs = 1;
+  optional uint64 request_body_max_bytes = 2;
+  optional uint64 inline_image_max_bytes = 3;
 }
 
 message StringMap {

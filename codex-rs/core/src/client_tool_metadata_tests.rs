@@ -45,6 +45,7 @@ fn request_with_metadata_and_source(
     ResponsesApiRequest {
         request_country: Default::default(),
         model: "test".to_string(),
+        instructions: None,
         input: vec![output],
         tools: None,
         tool_choice: "auto".to_string(),

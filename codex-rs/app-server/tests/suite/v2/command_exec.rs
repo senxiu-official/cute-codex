@@ -1,3 +1,4 @@
+// Exercise command/exec with a controlled shell, without host login-profile output.
 use anyhow::Context;
 use anyhow::Result;
 use app_test_support::TestAppServer;
@@ -53,7 +54,7 @@ async fn command_exec_without_streams_can_be_terminated() -> Result<()> {
     let process_id = "sleep-1".to_string();
     let command_request_id = mcp
         .send_command_exec_request(CommandExecParams {
-            command: vec!["sh".to_string(), "-lc".to_string(), "sleep 30".to_string()],
+            command: vec!["sh".to_string(), "-c".to_string(), "sleep 30".to_string()],
             process_id: Some(process_id.clone()),
             tty: false,
             stream_stdin: false,
@@ -104,7 +105,7 @@ async fn command_exec_without_process_id_keeps_buffered_compatibility() -> Resul
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf 'legacy-out'; printf 'legacy-err' >&2".to_string(),
             ],
             process_id: None,
@@ -153,7 +154,7 @@ async fn command_exec_env_overrides_merge_with_server_environment_and_support_un
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "/bin/sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf '%s|%s|%s|%s|%s|%s' \"$COMMAND_EXEC_BASELINE\" \"$COMMAND_EXEC_EXTRA\" \"${RUST_LOG-unset}\" \"$CODEX_HOME\" \"$OPENAI_FEDERATION_RULE_ID\" \"$openai_identity_token_file\"".to_string(),
             ],
             process_id: None,
@@ -268,7 +269,7 @@ async fn command_exec_accepts_permission_profile() -> Result<()> {
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf 'profile'".to_string(),
             ],
             process_id: None,
@@ -432,7 +433,7 @@ async fn command_exec_permission_profile_starts_selected_network_proxy() -> Resu
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf '%s' \"${CODEX_NETWORK_PROXY_ACTIVE-unset}\"".to_string(),
             ],
             process_id: None,
@@ -480,7 +481,7 @@ async fn command_exec_permission_profile_does_not_reuse_default_network_proxy() 
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf '%s' \"${CODEX_NETWORK_PROXY_ACTIVE-unset}\"".to_string(),
             ],
             process_id: None,
@@ -672,7 +673,7 @@ async fn command_exec_returns_error_when_local_environment_is_disabled() -> Resu
 
     let command_request_id = mcp
         .send_command_exec_request(CommandExecParams {
-            command: vec!["sh".to_string(), "-lc".to_string(), "true".to_string()],
+            command: vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
             process_id: None,
             tty: false,
             stream_stdin: false,
@@ -710,7 +711,7 @@ async fn command_exec_rejects_sandbox_policy_with_permission_profile() -> Result
 
     let command_request_id = mcp
         .send_command_exec_request(CommandExecParams {
-            command: vec!["sh".to_string(), "-lc".to_string(), "true".to_string()],
+            command: vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
             process_id: None,
             tty: false,
             stream_stdin: false,
@@ -751,7 +752,7 @@ async fn command_exec_rejects_disable_timeout_with_timeout_ms() -> Result<()> {
 
     let command_request_id = mcp
         .send_command_exec_request(CommandExecParams {
-            command: vec!["sh".to_string(), "-lc".to_string(), "sleep 1".to_string()],
+            command: vec!["sh".to_string(), "-c".to_string(), "sleep 1".to_string()],
             process_id: Some("invalid-timeout-1".to_string()),
             tty: false,
             stream_stdin: false,
@@ -792,7 +793,7 @@ async fn command_exec_rejects_disable_output_cap_with_output_bytes_cap() -> Resu
 
     let command_request_id = mcp
         .send_command_exec_request(CommandExecParams {
-            command: vec!["sh".to_string(), "-lc".to_string(), "sleep 1".to_string()],
+            command: vec!["sh".to_string(), "-c".to_string(), "sleep 1".to_string()],
             process_id: Some("invalid-cap-1".to_string()),
             tty: false,
             stream_stdin: false,
@@ -833,7 +834,7 @@ async fn command_exec_rejects_negative_timeout_ms() -> Result<()> {
 
     let command_request_id = mcp
         .send_command_exec_request(CommandExecParams {
-            command: vec!["sh".to_string(), "-lc".to_string(), "sleep 1".to_string()],
+            command: vec!["sh".to_string(), "-c".to_string(), "sleep 1".to_string()],
             process_id: Some("negative-timeout-1".to_string()),
             tty: false,
             stream_stdin: false,
@@ -874,7 +875,7 @@ async fn command_exec_without_process_id_rejects_streaming() -> Result<()> {
 
     let command_request_id = mcp
         .send_command_exec_request(CommandExecParams {
-            command: vec!["sh".to_string(), "-lc".to_string(), "cat".to_string()],
+            command: vec!["sh".to_string(), "-c".to_string(), "cat".to_string()],
             process_id: None,
             tty: false,
             stream_stdin: false,
@@ -917,7 +918,7 @@ async fn command_exec_non_streaming_respects_output_cap() -> Result<()> {
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf 'abcdef'; printf 'uvwxyz' >&2".to_string(),
             ],
             process_id: Some("cap-1".to_string()),
@@ -965,7 +966,7 @@ async fn command_exec_streaming_does_not_buffer_output() -> Result<()> {
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf 'abcdefghij'; sleep 30".to_string(),
             ],
             process_id: Some(process_id.clone()),
@@ -1029,7 +1030,7 @@ async fn command_exec_pipe_streams_output_and_accepts_write() -> Result<()> {
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "printf 'out-start\\n'; printf 'err-start\\n' >&2; IFS= read line; printf 'out:%s\\n' \"$line\"; printf 'err:%s\\n' \"$line\" >&2".to_string(),
             ],
             process_id: Some(process_id.clone()),
@@ -1105,7 +1106,7 @@ async fn command_exec_tty_implies_streaming_and_reports_pty_output() -> Result<(
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "stty -echo; if [ -t 0 ]; then printf 'tty\\n'; else printf 'notty\\n'; fi; IFS= read line; printf 'echo:%s\\n' \"$line\"".to_string(),
             ],
             process_id: Some(process_id.clone()),
@@ -1176,7 +1177,7 @@ async fn command_exec_tty_supports_initial_size_and_resize() -> Result<()> {
         .send_command_exec_request(CommandExecParams {
             command: vec![
                 "sh".to_string(),
-                "-lc".to_string(),
+                "-c".to_string(),
                 "stty -echo; printf 'start:%s\\n' \"$(stty size)\"; IFS= read _line; printf 'after:%s\\n' \"$(stty size)\"".to_string(),
             ],
             process_id: Some(process_id.clone()),
@@ -1330,6 +1331,83 @@ async fn command_exec_process_ids_are_connection_scoped_and_disconnect_terminate
         .kill()
         .await
         .context("failed to stop websocket app-server process")?;
+    Ok(())
+}
+
+// Regression for a disconnected connection leaving sandbox descendants alive.
+// Each marker must disappear within the existing five-second deadline, while
+// another connection must remain usable.
+#[tokio::test]
+async fn command_exec_disconnect_terminates_all_owned_processes_within_five_seconds() -> Result<()>
+{
+    let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), &server.uri(), "never")?;
+    let (mut process, bind_addr) = spawn_websocket_server(codex_home.path()).await?;
+    let mut ws = connect_websocket(bind_addr).await?;
+    let mut survivor = connect_websocket(bind_addr).await?;
+    send_initialize_request(&mut ws, 1, "disconnect_owner").await?;
+    read_initialize_response(&mut ws, 1).await?;
+    send_initialize_request(&mut survivor, 2, "surviving_connection").await?;
+    read_initialize_response(&mut survivor, 2).await?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let mut markers = Vec::new();
+    for id in [101, 102] {
+        let process_id = format!("owned-{id}");
+        let marker = format!("codex-command-exec-marker-{nonce}-{id}");
+        send_request(
+            &mut ws,
+            "command/exec",
+            id,
+            Some(serde_json::json!({
+                "command": ["python3", "-c",
+                    "import time; print('ready', flush=True); time.sleep(30)", marker],
+                "processId": process_id,
+                "streamStdoutStderr": true,
+            })),
+        )
+        .await?;
+        collect_command_exec_output_until(
+            CommandExecDeltaReader::Websocket(&mut ws),
+            &process_id,
+            "owned command ready",
+            |output, _| output.stdout.contains("ready\n"),
+        )
+        .await?;
+        markers.push(marker);
+    }
+    ws.close(None).await?;
+    timeout(Duration::from_secs(5), async {
+        for marker in &markers {
+            wait_for_process_marker(marker, false).await?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("connection-owned commands did not exit within five seconds")??;
+    send_request(
+        &mut survivor,
+        "command/exec",
+        103,
+        Some(serde_json::json!({"command": ["sh", "-c", "printf alive"]})),
+    )
+    .await?;
+    loop {
+        if let JSONRPCMessage::Response(response) = read_jsonrpc_message(&mut survivor).await?
+            && response.id == RequestId::Integer(103)
+        {
+            let result: CommandExecResponse = serde_json::from_value(response.result)?;
+            assert_eq!(result.exit_code, 0);
+            assert_eq!(result.stdout, "alive");
+            break;
+        }
+    }
+    process
+        .kill()
+        .await
+        .context("stop regression websocket server")?;
     Ok(())
 }
 

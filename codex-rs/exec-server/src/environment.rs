@@ -1981,7 +1981,13 @@ mod tests {
             .start(crate::ExecParams {
                 metadata: Default::default(),
                 process_id: ProcessId::from("default-env-proc"),
-                argv: vec!["true".to_string()],
+                argv: if cfg!(windows) {
+                    ["cmd.exe", "/d", "/c", "exit /b 0"]
+                        .map(str::to_owned)
+                        .to_vec()
+                } else {
+                    vec!["true".to_string()]
+                },
                 cwd: PathUri::from_host_native_path(
                     std::env::current_dir().expect("read current dir"),
                 )

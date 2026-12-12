@@ -87,11 +87,15 @@ impl Session {
             }
             self.mark_interrupted();
             // Keep the slot occupied so injected mail can wake only after TurnAborted.
+            if turn.maintenance_finalization.is_none() {
+                turn.maintenance_finalization = Some(self.maintenance_execution.finalizing());
+            }
             turn.finishing = Some(CancellationToken::new());
             let finishing_turn = ActiveTurn {
                 prompts: turn.prompts.clone(),
                 turn_id: turn.turn_id.clone(),
                 admitted: turn.admitted,
+                maintenance_finalization: None,
                 task: None,
                 sampling_interrupt: None,
                 turn_state: Arc::clone(&turn.turn_state),

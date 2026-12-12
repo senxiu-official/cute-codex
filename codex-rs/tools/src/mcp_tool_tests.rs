@@ -15,6 +15,50 @@ fn mcp_tool(name: &str, description: &str, input_schema: serde_json::Value) -> r
 }
 
 #[test]
+fn mcp_one_of_preserves_negated_routing_constraints_and_refs() {
+    let input_schema = serde_json::json!({
+        "type": "object",
+        "properties": {"to": {"type": "string"}, "delegation": {"type": "string"}},
+        "$defs": {"explicit_target": {"required": ["to"]}},
+        "oneOf": [
+            {"required": ["to"], "not": {"required": ["delegation"]}},
+            {"required": ["delegation"], "not": {"$ref": "#/$defs/explicit_target"}}
+        ]
+    });
+    let tool = mcp_tool("tell", "Send a message", input_schema);
+    let parsed = parse_mcp_tool(&tool).unwrap();
+    let wire = serde_json::to_value(crate::tool_definition_to_responses_api_tool(parsed)).unwrap();
+    let params = &wire["parameters"];
+    assert_eq!(params["oneOf"][0]["not"]["required"], serde_json::json!(["delegation"]));
+    assert_eq!(params["oneOf"][1]["not"]["$ref"], "#/$defs/explicit_target");
+    assert_eq!(params["$defs"]["explicit_target"]["required"], serde_json::json!(["to"]));
+}
+
+#[test]
+fn mcp_drops_negation_when_its_constraints_cannot_round_trip() {
+    let tool = mcp_tool(
+        "tell",
+        "Send a message",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "length": {"type": "string", "not": {"minLength": 1}},
+                "pattern": {"type": "string", "not": {"type": "string", "pattern": "^secret$"}},
+                "nested": {"type": "string", "not": {"anyOf": [{"maxLength": 3}, {"type": "number"}]}}
+            }
+        }),
+    );
+    let parsed = parse_mcp_tool(&tool).unwrap();
+    let wire = serde_json::to_value(crate::tool_definition_to_responses_api_tool(parsed)).unwrap();
+    for name in ["length", "pattern", "nested"] {
+        assert_eq!(
+            wire["parameters"]["properties"][name],
+            serde_json::json!({"type": "string"})
+        );
+    }
+}
+
+#[test]
 fn mcp_schema_max_bytes_uses_the_utf8_compaction_threshold() {
     let input_schema = serde_json::json!({
         "type": "object",

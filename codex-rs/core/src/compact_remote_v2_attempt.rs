@@ -136,7 +136,10 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 .then(|| history.raw_items().cloned().collect());
             let (mut input, metadata): (Vec<_>, Vec<_>) = history
                 .for_prompt_annotated(
-                    &model_info.input_modalities,
+                    &sess
+                        .services
+                        .model_client
+                        .compaction_input_modalities(&model_info),
                     sess.services.image_store.as_ref(),
                 )
                 .await
@@ -278,7 +281,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
             .push(ResponseItem::CompactionTrigger {});
         // A retry can edit its input while the worker still holds this attempt's snapshot.
         let trace_prompt = Arc::clone(&prompt);
-        let trace_model = model_info.slug.clone();
+        let trace_model = model_info.request_model().to_owned();
         let trace_attempt = compaction_trace.start_attempt(move || {
             serde_json::json!({
                 "model": trace_model,
@@ -390,7 +393,12 @@ pub(crate) async fn capture_background_input(
         step_context.settings.model_info.usable_context_window(),
         &base_instructions,
     );
-    snapshot.normalize_history(&step_context.settings.model_info.input_modalities);
+    snapshot.normalize_history(
+        &sess
+            .services
+            .model_client
+            .compaction_input_modalities(&step_context.settings.model_info),
+    );
     snapshot.project_file_audio_for_prompt();
     let (mut input, metadata): (Vec<_>, Vec<_>) = snapshot
         .into_annotated_items()

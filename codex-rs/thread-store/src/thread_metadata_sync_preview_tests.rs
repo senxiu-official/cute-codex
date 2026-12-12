@@ -37,6 +37,7 @@ fn delegated_output_emits_only_first_preview_in_live_patch() {
                 output: FunctionCallOutputBody::Text(format!(
                     "<codex_delegation>\n  <source_thread_id>source</source_thread_id>\n  <input>{text}</input>\n</codex_delegation>"
                 )),
+                external_input_view: None,
             }),
             started_at_ms: Some(0),
             completed_at_ms: 0,

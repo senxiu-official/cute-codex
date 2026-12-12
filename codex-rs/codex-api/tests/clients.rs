@@ -347,6 +347,7 @@ async fn responses_client_stream_request_preserves_item_ids() -> Result<()> {
     let request = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-test".into(),
+        instructions: None,
         input: vec![ResponseItem::Message {
             status: None,
             encrypted_content: None,
@@ -405,6 +406,7 @@ async fn responses_client_stream_request_sends_routing_fields_ahead_of_large_inp
     let request = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-test".into(),
+        instructions: None,
         input: vec![ResponseItem::Message {
             status: None,
             encrypted_content: None,
@@ -499,6 +501,7 @@ fn sampling_request(input: Vec<ResponseItem>) -> ResponsesApiRequest {
     ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-test".into(),
+        instructions: None,
         input,
         tools: Some(empty_tools().into()),
         tool_choice: "auto".into(),
@@ -703,6 +706,7 @@ async fn azure_store_sends_ids_and_headers() -> Result<()> {
     let request = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-test".into(),
+        instructions: None,
         input: vec![ResponseItem::Message {
             status: None,
             encrypted_content: None,

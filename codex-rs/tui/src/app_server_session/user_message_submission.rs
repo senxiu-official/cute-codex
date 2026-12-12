@@ -373,9 +373,20 @@ impl AppServerSession {
 pub(crate) fn active_turn_not_steerable_turn_error(
     error: &TypedRequestError,
 ) -> Option<AppServerTurnError> {
-    let TypedRequestError::Server { source, .. } = error else {
+    let TypedRequestError::Server { method, source } = error else {
         return None;
     };
+    // Some backends lack turn/steer; keep their queued-input fallback.
+    if method == "turn/steer" && source.code == -32601 {
+        return Some(AppServerTurnError {
+            message:
+                "This backend cannot steer an active turn; queue the message until it finishes."
+                    .to_string(),
+            codex_error_info: None,
+            additional_details: None,
+            misalignment: None,
+        });
+    }
     let turn_error: AppServerTurnError = serde_json::from_value(source.data.clone()?).ok()?;
     matches!(
         turn_error.codex_error_info,

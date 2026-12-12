@@ -44,7 +44,7 @@ pub fn apply_rollout_item(
         RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::RetainedContext(_)
         | RolloutItem::SecurityRiskScore(_) => {}
-        RolloutItem::RealtimeItem(_) => {}
+        RolloutItem::ExternalInput(_) | RolloutItem::RealtimeItem(_) => {}
         RolloutItem::TokenUsageRecord(_) => {}
     }
     if metadata.model_provider.is_empty() {
@@ -79,6 +79,7 @@ pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
         | RolloutItem::Compacted(_)
+        | RolloutItem::ExternalInput(_)
         | RolloutItem::RealtimeItem(_)
         | RolloutItem::RetainedContext(_)
         | RolloutItem::DynamicToolsUpdated { .. }
@@ -326,6 +327,7 @@ mod tests {
                     name: "create_thread".to_string(),
                     namespace: Some("codex_app".to_string()),
                     output: codex_protocol::models::FunctionCallOutputBody::Text(text.to_string()),
+                    external_input_view: None,
                 }),
                 started_at_ms: Some(0),
                 completed_at_ms: 0,
@@ -582,6 +584,7 @@ mod tests {
             &mut metadata,
             &RolloutItem::TurnContext(TurnContextItem {
                 turn_id: Some("turn-1".to_string()),
+                owner_input_batch: None,
                 root_turn_id: None,
                 direct_only_tool_namespaces: None,
                 disabled_plugin_ids: None,
@@ -625,6 +628,7 @@ mod tests {
             &mut metadata,
             &RolloutItem::TurnContext(TurnContextItem {
                 turn_id: Some("turn-1".to_string()),
+                owner_input_batch: None,
                 root_turn_id: None,
                 direct_only_tool_namespaces: None,
                 disabled_plugin_ids: None,
@@ -668,6 +672,7 @@ mod tests {
             &mut metadata,
             &RolloutItem::TurnContext(TurnContextItem {
                 turn_id: Some("turn-1".to_string()),
+                owner_input_batch: None,
                 root_turn_id: None,
                 direct_only_tool_namespaces: None,
                 disabled_plugin_ids: None,
@@ -700,6 +705,7 @@ mod tests {
             &mut metadata,
             &RolloutItem::TurnContext(TurnContextItem {
                 turn_id: Some("turn-1".to_string()),
+                owner_input_batch: None,
                 root_turn_id: None,
                 direct_only_tool_namespaces: None,
                 disabled_plugin_ids: None,

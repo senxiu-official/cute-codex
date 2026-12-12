@@ -326,6 +326,10 @@ fn legacy_non_tty_cmd_emits_output() {
 
 #[test]
 fn elevated_non_tty_cmd_forwards_env_output_and_exit() {
+    if !crate::setup::is_elevated().expect("query test process elevation") {
+        eprintln!("Skipping elevated sandbox session test: the test process is not elevated");
+        return;
+    }
     let _account_guard =
         WindowsSandboxAccountTestGuard::acquire().expect("lock Windows sandbox test accounts");
     let _guard = legacy_process_test_guard();

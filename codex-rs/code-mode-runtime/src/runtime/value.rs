@@ -69,7 +69,7 @@ fn mcp_output_item(block: &JsonValue) -> Result<OutputItem, String> {
             Err("content cannot emit encrypted MCP text".to_string())
         }
         FunctionCallOutputContentItem::InputImage {
-            image: ImageReference::File { .. },
+            image: ImageReference::File { .. } | ImageReference::Saved { .. },
             ..
         } => Err("content expects inline MCP image data".to_string()),
     }

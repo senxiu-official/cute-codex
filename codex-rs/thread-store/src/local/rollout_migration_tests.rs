@@ -560,6 +560,131 @@ async fn migration_projects_explicit_and_implicit_legacy_completed_items() {
 }
 
 #[tokio::test]
+async fn migration_consumes_only_matching_adjacent_legacy_assistant_mirrors() {
+    use codex_protocol::items::AgentMessageContent;
+    use codex_protocol::items::AgentMessageItem;
+    let home = TempDir::new().expect("create Codex home");
+    let thread_id = ThreadId::new();
+    let message = AgentMessageItem {
+        moderation: None,
+        id: "original-id".into(),
+        content: ["first", "second"]
+            .map(|text| AgentMessageContent::Text { text: text.into() })
+            .into(),
+        phase: None,
+        memory_citation: None,
+        delivery: None,
+        questions: None,
+    };
+    let canonical = RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+        thread_id,
+        turn_id: "turn".into(),
+        item: TurnItem::AgentMessage(message),
+        started_at_ms: None,
+        completed_at_ms: 1_735_905_601_000,
+        content_token_count: Some(2),
+    }));
+    let path = write_rollout(
+        home.path(),
+        thread_id,
+        SessionSource::Cli,
+        vec![
+            started("turn"),
+            canonical,
+            agent_message("first"),
+            agent_message("second"),
+            agent_message("second"),
+            completed("turn"),
+        ],
+    );
+    let store = indexed_store(home.path()).await;
+    store
+        .migrate_rollouts(apply_options())
+        .await
+        .expect("migrate legacy assistant mirrors");
+    let messages: Vec<_> = read_rollout(&path)
+        .into_iter()
+        .filter_map(|line| match line.item {
+            RolloutItem::EventMsg {
+                event:
+                    EventMsg::ItemCompleted(ItemCompletedEvent {
+                        item: TurnItem::AgentMessage(message),
+                        content_token_count,
+                        ..
+                    }),
+                ..
+            } => Some((message, content_token_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].0.id, "original-id");
+    assert_eq!(messages[0].1, Some(2));
+    assert_ne!(messages[1].0.id, "original-id");
+    assert!(
+        matches!(messages[1].0.content.as_slice(), [AgentMessageContent::Text { text }] if text == "second")
+    );
+}
+
+#[tokio::test]
+async fn migration_preserves_preexisting_mcp_arguments_errors_and_widget_identity() {
+    let home = TempDir::new().expect("create Codex home");
+    let thread_id = ThreadId::new();
+    let arguments = json!({"link_id": "requested", "text": "汉".repeat(90_000)});
+    let error = "错".repeat(24_000);
+    let resource_uri = "ui://private/widget";
+    let ui = codex_protocol::items::McpAppUi {
+        resource_uri: resource_uri.to_string(),
+        preferred_model_display_mode: codex_protocol::items::McpAppDisplayMode::Inline,
+    };
+    let completion = serde_json::from_value(json!({
+        "type": "mcp_tool_call_end",
+        "call_id": "widget", "turn_id": "original",
+        "invocation": {"server":"codex_apps", "tool":"widget", "arguments":arguments},
+        "link_id": "resolved", "mcp_app_ui": ui, "mcp_app_resource_uri": resource_uri,
+        "duration": {"secs":0,"nanos":1}, "result":{"Err":error}
+    }))
+    .expect("decode legacy MCP completion");
+    let path = write_rollout(
+        home.path(),
+        thread_id,
+        SessionSource::Cli,
+        vec![
+            started("original"),
+            RolloutItem::EventMsg(completion),
+            completed("original"),
+        ],
+    );
+    let store = indexed_store(home.path()).await;
+    store
+        .migrate_rollouts(apply_options())
+        .await
+        .expect("migrate legacy rollout");
+    let call = read_rollout(&path)
+        .into_iter()
+        .find_map(|line| match line.item {
+            RolloutItem::EventMsg {
+                event:
+                    EventMsg::ItemCompleted(ItemCompletedEvent {
+                        item: TurnItem::McpToolCall(call),
+                        ..
+                    }),
+                ..
+            } => Some(call),
+            _ => None,
+        })
+        .expect("migrated MCP completion");
+    assert!(call.arguments == arguments, "saved arguments changed");
+    assert!(
+        call.error.is_some_and(|saved| saved.message == error),
+        "saved error changed"
+    );
+    assert_eq!(call.mcp_app_resource_uri.as_deref(), Some(resource_uri));
+    assert_eq!(call.mcp_app_ui, Some(ui));
+    assert_eq!(call.link_id.as_deref(), Some("resolved"));
+}
+
+#[tokio::test]
 async fn migration_preserves_image_generation_failure_metadata() {
     let home = TempDir::new().expect("create Codex home");
     let thread_id = ThreadId::new();
@@ -2334,6 +2459,7 @@ async fn migration_compacts_subagent_prefix_and_does_not_project_it() {
             started("child-turn"),
             RolloutItem::TurnContext(TurnContextItem {
                 turn_id: Some("child-turn".to_string()),
+                owner_input_batch: None,
                 root_turn_id: None,
                 direct_only_tool_namespaces: None,
                 disabled_plugin_ids: None,

@@ -526,6 +526,11 @@ impl CodexErr {
     fn retry_policy(&self) -> RetryPolicy {
         match self.details() {
             CodexErrorDetails::UnexpectedStatus(error)
+                if error.status == StatusCode::PAYLOAD_TOO_LARGE =>
+            {
+                RetryPolicy::Never
+            }
+            CodexErrorDetails::UnexpectedStatus(error)
                 if is_runtime_auth_denial(
                     error.status,
                     &error.body,

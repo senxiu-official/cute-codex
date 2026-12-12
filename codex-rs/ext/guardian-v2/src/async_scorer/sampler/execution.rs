@@ -152,6 +152,7 @@ impl SamplingExecution {
             | LunaSamplerError::Superseded
             | LunaSamplerError::InputTooLarge
             | LunaSamplerError::QueueFull
+            | LunaSamplerError::SavedImage(_)
             | LunaSamplerError::Api(
                 ApiError::Transport(
                     TransportError::Build(_)

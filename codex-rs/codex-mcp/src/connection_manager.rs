@@ -571,6 +571,12 @@ impl McpConnectionSet {
             };
             let metadata = McpServerMetadata::new(server_key.clone(), &server);
             let configured_config = server.config().clone();
+            let cutex_agent_tools = server_name == "cutex"
+                && matches!(&configured_config.transport,
+                    McpServerTransportConfig::Stdio { env, env_vars, .. }
+                    if env.as_ref().is_some_and(|values| values.contains_key("CUTEX_AGENT_BUS_URL"))
+                        || env_vars.iter().any(|variable| variable.name() == "CUTEX_AGENT_BUS_URL"));
+            let refresh_tool_list = config.client.mcp_tool_list_changed || cutex_agent_tools;
             let protocol_mode = if matches!(
                 &configured_config.transport,
                 McpServerTransportConfig::StreamableHttp { .. }
@@ -767,6 +773,7 @@ impl McpConnectionSet {
                     || server_name == CODEX_APPS_MCP_SERVER_NAME
                     || server.requires_read_only_mcp_tools()
                     || matches!(configured_config.auth, McpServerAuth::EmaAuth)
+                    || cutex_agent_tools
                 {
                     return None;
                 }
@@ -785,7 +792,7 @@ impl McpConnectionSet {
                     (&client_elicitation_capability, &client_mcp_extensions),
                     Some((&connection_identity, cache_mode, server.is_agent_plugin())),
                 )?;
-                context.track_tool_list_changes = config.client.mcp_tool_list_changed;
+                context.track_tool_list_changes = refresh_tool_list;
                 context.before_stdio_discovery =
                     expected_protocol_mode == Some(McpProtocolMode::DiscoverLocalStdio);
                 Some(context)
@@ -867,7 +874,7 @@ impl McpConnectionSet {
                                 connection: Arc::clone(connection),
                                 protocol_mode,
                                 startup_readiness: configured_config.startup_readiness,
-                                refresh_tool_list: config.client.mcp_tool_list_changed,
+                                refresh_tool_list,
                                 refresh_timeout: startup_timeout,
                                 metadata,
                                 tool_filter: configured_tool_filter,
@@ -894,7 +901,7 @@ impl McpConnectionSet {
             if !uses_ema_auth
                 && let Some(previous_view) =
                     reusable_previous.and_then(|previous| previous.servers.get(&server_key))
-                && previous_view.refresh_tool_list == config.client.mcp_tool_list_changed
+                && previous_view.refresh_tool_list == refresh_tool_list
                 && (same_owner || !previous_view.connection.may_use_legacy_fallback())
             {
                 let connection = Arc::clone(&previous_view.connection);
@@ -947,7 +954,7 @@ impl McpConnectionSet {
                             connection,
                             protocol_mode,
                             startup_readiness: configured_config.startup_readiness,
-                            refresh_tool_list: config.client.mcp_tool_list_changed,
+                            refresh_tool_list,
                             refresh_timeout: startup_timeout,
                             metadata,
                             tool_filter: configured_tool_filter,
@@ -1107,7 +1114,7 @@ impl McpConnectionSet {
                     }),
                     protocol_mode,
                     startup_readiness: configured_config.startup_readiness,
-                    refresh_tool_list: config.client.mcp_tool_list_changed,
+                    refresh_tool_list,
                     refresh_timeout: startup_timeout,
                     metadata,
                     tool_filter: configured_tool_filter,

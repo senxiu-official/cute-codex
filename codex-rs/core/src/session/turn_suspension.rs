@@ -47,9 +47,11 @@ pub(super) async fn suspend_turn_and_shutdown(
         if task.kind != TaskKind::Regular {
             return Ok(SuspendTurnOutcome::UnsupportedTask);
         }
-        active.take().ok_or_else(|| {
-            CodexErr::Fatal("accepted root turn suspension had no running turn".to_string())
-        })?
+        session
+            .take_active_turn_for_cleanup(&mut active)
+            .ok_or_else(|| {
+                CodexErr::Fatal("accepted root turn suspension had no running turn".to_string())
+            })?
     };
 
     let task = turn.task.take().ok_or_else(|| {

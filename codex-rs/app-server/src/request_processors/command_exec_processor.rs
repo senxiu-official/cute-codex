@@ -3,6 +3,9 @@ use codex_core::exec_env::inject_apply_patch_env;
 use codex_core::windows_sandbox::local_binding_policy_for_sandbox;
 use codex_protocol::shell_environment::is_non_inheritable_env_var;
 use codex_sandboxing::managed_proxy_routing_for_windows_sandbox;
+use codex_utils_absolute_path::AbsolutePathBufGuard;
+use codex_utils_path_uri::PathUri;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(crate) struct CommandExecRequestProcessor {
@@ -36,9 +39,10 @@ impl CommandExecRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: CommandExecParams,
+        disconnect: CancellationToken,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         self.require_local_environment()?;
-        self.exec_one_off_command(request_id, params)
+        self.exec_one_off_command(request_id, params, disconnect)
             .await
             .map(|()| None)
     }
@@ -94,8 +98,9 @@ impl CommandExecRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: CommandExecParams,
+        disconnect: CancellationToken,
     ) -> Result<(), JSONRPCErrorError> {
-        self.exec_one_off_command_inner(request_id.clone(), params)
+        self.exec_one_off_command_inner(request_id.clone(), params, disconnect)
             .await
     }
 
@@ -103,6 +108,7 @@ impl CommandExecRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
         params: CommandExecParams,
+        disconnect: CancellationToken,
     ) -> Result<(), JSONRPCErrorError> {
         tracing::debug!("ExecOneOffCommand params: {params:?}");
 
@@ -187,11 +193,13 @@ impl CommandExecRequestProcessor {
             Some(output_bytes_cap.unwrap_or(DEFAULT_OUTPUT_BYTES_CAP))
         };
         let expiration = if disable_timeout {
-            ExecExpiration::Cancellation(CancellationToken::new())
+            ExecExpiration::Cancellation(disconnect.clone())
         } else {
-            match timeout_ms {
-                Some(timeout_ms) => timeout_ms.into(),
-                None => ExecExpiration::DefaultTimeout,
+            ExecExpiration::TimeoutOrCancellation {
+                timeout: std::time::Duration::from_millis(
+                    timeout_ms.unwrap_or(codex_core::exec::DEFAULT_EXEC_COMMAND_TIMEOUT_MS),
+                ),
+                cancellation: disconnect.clone(),
             }
         };
         let capture_policy = if disable_output_cap {
@@ -199,7 +207,7 @@ impl CommandExecRequestProcessor {
         } else {
             ExecCapturePolicy::ShellTool
         };
-        let sandbox_cwd = if permission_profile.is_some() {
+        let mut sandbox_cwd = if permission_profile.is_some() {
             cwd.clone()
         } else {
             self.config.cwd.clone()
@@ -249,29 +257,61 @@ impl CommandExecRequestProcessor {
             let policy = policy
                 .try_to_core()
                 .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
-            if managed
-                && let codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
-                    writable_roots,
-                    ..
-                } = &policy
-                && writable_roots
-                    .iter()
-                    .any(|root| !self.config.workspace_roots.contains(root))
+            if let codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
+                writable_roots, ..
+            } = &policy
             {
-                return Err(invalid_request(
-                    "sandboxPolicy.writableRoots exceeds the selected workspace roots",
-                ));
+                if managed
+                    && writable_roots
+                        .iter()
+                        .any(|root| !self.config.workspace_roots.contains(root))
+                {
+                    return Err(invalid_request(
+                        "sandboxPolicy.writableRoots exceeds the selected workspace roots",
+                    ));
+                }
+                // WorkspaceWrite implicitly grants its policy cwd. When the launcher
+                // started in home, use the selected project without granting an
+                // arbitrary command cwd or dropping an explicit home grant.
+                if cwd != self.config.cwd
+                    && let Some(home) = AbsolutePathBufGuard::home_directory()
+                    && let Ok(home) = AbsolutePathBuf::try_from(home)
+                    && let launch_dir = self
+                        .config
+                        .cwd
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.config.cwd.clone())
+                    && home.canonicalize().unwrap_or(home) == launch_dir
+                {
+                    if let Some(project) = selected_project_root(
+                        &cwd,
+                        &launch_dir,
+                        writable_roots,
+                        &self.config.workspace_roots,
+                    ) {
+                        sandbox_cwd = project;
+                    }
+                }
             }
             let mut permissions = self.config.permissions.clone();
             permissions
                 .set_legacy_sandbox_policy(policy, &sandbox_cwd)
                 .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
+            let workspace_roots = if sandbox_cwd == self.config.cwd {
+                self.config.effective_workspace_roots()
+            } else {
+                permissions
+                    .workspace_roots()
+                    .iter()
+                    .map(PathUri::from_abs_path)
+                    .collect()
+            };
             (
                 permissions.effective_permission_profile(),
                 self.config.permissions.network.clone(),
                 self.config.permissions.permission_profile().clone(),
                 self.config.managed_network_requirements_enabled(),
-                self.config.effective_workspace_roots(),
+                workspace_roots,
             )
         } else {
             (
@@ -351,6 +391,7 @@ impl CommandExecRequestProcessor {
         .map_err(|err| internal_error(format!("exec failed: {err}")))?;
         self.command_exec_manager
             .start(StartCommandExecParams {
+                disconnect,
                 outgoing,
                 request_id: request_for_task,
                 process_id,
@@ -363,5 +404,73 @@ impl CommandExecRequestProcessor {
                 size,
             })
             .await
+    }
+}
+
+// Modified for cute-codex from openai/codex#66723. Keep root selection testable
+// without relying on a particular OS sandbox backend or the user's home.
+fn selected_project_root(
+    cwd: &AbsolutePathBuf,
+    launch_dir: &AbsolutePathBuf,
+    explicit: &[AbsolutePathBuf],
+    configured: &[AbsolutePathBuf],
+) -> Option<AbsolutePathBuf> {
+    let command_dir = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+    let candidates = if explicit.is_empty() {
+        configured
+    } else {
+        explicit
+    };
+    let mut selected = None;
+    let mut depth = 0;
+    for root in candidates {
+        let resolved = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if !explicit.is_empty() && &resolved == launch_dir {
+            return None;
+        }
+        let components = resolved.components().count();
+        if !launch_dir.starts_with(&resolved)
+            && (cwd.starts_with(root) || command_dir.starts_with(&resolved))
+            && (selected.is_none() || components >= depth)
+        {
+            depth = components;
+            selected = Some(root.clone());
+        }
+    }
+    selected
+}
+
+#[cfg(test)]
+mod project_root_tests {
+    use super::*;
+    use std::slice::from_ref;
+
+    #[test]
+    fn selected_project_root_uses_innermost_match_and_respects_explicit_grants()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = AbsolutePathBuf::from_absolute_path(temp.path().canonicalize()?)?;
+        let project = home.join("project");
+        let nested = project.join("nested");
+        let cwd = nested.join("src");
+        std::fs::create_dir_all(&cwd)?;
+        let configured = vec![project.clone(), nested.clone()];
+        assert_eq!(
+            selected_project_root(&cwd, &home, &[], &configured),
+            Some(nested)
+        );
+        assert_eq!(
+            selected_project_root(&cwd, &home, from_ref(&project), &configured),
+            Some(project.clone())
+        );
+        assert_eq!(
+            selected_project_root(&cwd, &home, &[project, home.clone()], &configured),
+            None
+        );
+        assert_eq!(
+            selected_project_root(&home.join("other"), &home, &[], &configured),
+            None
+        );
+        Ok(())
     }
 }

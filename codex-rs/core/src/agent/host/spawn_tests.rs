@@ -260,3 +260,115 @@ async fn same_manager_creation_retains_step_executor_and_shares_exec_policy() ->
     parent.shutdown_and_wait().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn unavailable_exec_rules_block_child_inheritance_and_recover_on_reload() -> anyhow::Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let rules = home.path().join("rules");
+    std::fs::create_dir(&rules)?;
+    let file = rules.join("user.rules");
+    std::fs::write(&file, "prefix_rule(")?;
+    let mut config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(home.path().to_path_buf())
+        .build()
+        .await?;
+    config.features.enable(Feature::MultiAgentV2)?;
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        home.path().to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let parent = manager
+        .start_thread(StartThreadOptions::new(config))
+        .await?
+        .thread;
+    let call = spawn_call(&parent).await?;
+    let reservation = InvocationReservation::default();
+    reservation.reserve(&parent.session, &call.turn, &call.call_id)?;
+    let _guard = reservation.activate(&call);
+    let invocation = parent.tool_invocation(&call.turn.sub_id, &call.call_id)?;
+    let export_error = parent
+        .prepare_child(&invocation)
+        .await
+        .err()
+        .expect("invalid snapshot cannot be exported");
+    assert!(
+        export_error.to_string().contains("user.rules"),
+        "{export_error}"
+    );
+    let id = ThreadId::new();
+    let create_error = parent
+        .create_child(
+            &invocation,
+            ThreadCreateRequest {
+                task_name: "fixture".into(),
+                fork_mode: None,
+                agent_type: None,
+                model: None,
+                service_tier: None,
+                reasoning_effort: None,
+            },
+            HostThreadSpawnReservation {
+                thread_id: id,
+                control: Arc::clone(&parent.session.services.agent_control),
+                turn_admission: None,
+                usage_accounting: None,
+            },
+        )
+        .await
+        .err()
+        .expect("invalid snapshot cannot be inherited");
+    assert!(
+        create_error.to_string().contains("user.rules"),
+        "{create_error}"
+    );
+    assert!(manager.get_thread(id).await.is_err());
+
+    std::fs::write(
+        &file,
+        r#"prefix_rule(pattern=["fixture-command"], decision="forbidden")"#,
+    )?;
+    let config = parent.config().await;
+    assert_eq!(
+        parent
+            .refresh_runtime_config(Arc::clone(&config), config.as_ref().clone())
+            .await,
+        ConfigRefreshOutcome::Published
+    );
+    let complete = parent.prepare_child(&invocation).await?.exec_policy;
+    assert_eq!(
+        complete
+            .check(&["fixture-command".into()], &|_| Decision::Allow)
+            .decision,
+        Decision::Forbidden
+    );
+
+    std::fs::write(&file, "prefix_rule(")?;
+    let config = parent.config().await;
+    assert_eq!(
+        parent
+            .refresh_runtime_config(Arc::clone(&config), config.as_ref().clone())
+            .await,
+        ConfigRefreshOutcome::Published
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let codex_protocol::protocol::EventMsg::Warning(warning) =
+                parent.next_event().await?.msg
+                && warning.message.contains("keeping the previous policy")
+                && warning.message.contains("user.rules")
+            {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await??;
+    assert!(Arc::ptr_eq(
+        &complete,
+        &parent.prepare_child(&invocation).await?.exec_policy
+    ));
+    parent.shutdown_and_wait().await?;
+    Ok(())
+}

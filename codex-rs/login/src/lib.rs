@@ -64,6 +64,7 @@ pub use auth::RefreshTokenError;
 pub use auth::RequestAuthChange;
 pub use auth::UnauthorizedRecovery;
 pub use auth::WorkloadIdentityAccount;
+pub use auth::configure_auth_file;
 pub use auth::default_client;
 pub use auth::enforce_login_restrictions;
 pub use auth::is_workload_identity_selected;
@@ -84,6 +85,7 @@ pub use oauth::OAuthDeviceCodePrompt;
 pub use outbound_proxy::AuthRouteConfig;
 pub use token_data::TokenData;
 
+pub use auth::explicit_auth_file_selected;
 // Existing inference-gateway names continue to refer to the same grant manager.
 pub use oauth_session::OAuthLoginControl as GatewayLoginControl;
 pub use oauth_session::OAuthSessionConfig as GatewayAuthConfig;

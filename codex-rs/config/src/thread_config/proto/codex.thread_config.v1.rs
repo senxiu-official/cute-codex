@@ -94,6 +94,10 @@ pub struct ModelProvider {
 pub struct ModelProviderCapabilities {
     #[prost(bool, optional, tag = "1")]
     pub cyber_access_programs: ::core::option::Option<bool>,
+    #[prost(uint64, optional, tag = "2")]
+    pub request_body_max_bytes: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub inline_image_max_bytes: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StringMap {

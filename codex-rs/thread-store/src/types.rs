@@ -264,6 +264,10 @@ pub struct PreparedFork {
     pub last_inherited_turn_id: Option<String>,
     /// Bounded model context selected by the requested fork boundary.
     pub model_context: Arc<Vec<RolloutItem>>,
+    /// Complete rollout file of the source thread's own segment, when the backend has one.
+    /// `model_context` starts at the newest compaction, so history-wide checks (ExternalInput
+    /// recovery) must read this file instead.
+    pub source_rollout_path: Option<PathBuf>,
     /// Opening preview from the frozen transcript when compaction omitted it from model context.
     pub preview_before_compaction: Option<String>,
     /// Prevents the source thread from being deleted until the child's history reference is
@@ -287,6 +291,7 @@ impl PreparedFork {
             history_base,
             last_inherited_turn_id: None,
             model_context,
+            source_rollout_path: None,
             preview_before_compaction: None,
             _source_reservation: Some(Box::new(source_reservation)),
         }
@@ -304,9 +309,16 @@ impl PreparedFork {
             history_base,
             last_inherited_turn_id: None,
             model_context,
+            source_rollout_path: None,
             preview_before_compaction: None,
             _source_reservation: None,
         }
+    }
+
+    /// Names the source segment's complete rollout file (see `source_rollout_path`).
+    pub fn with_source_rollout_path(mut self, path: PathBuf) -> Self {
+        self.source_rollout_path = Some(path);
+        self
     }
 }
 

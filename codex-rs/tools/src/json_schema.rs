@@ -13,6 +13,7 @@ use compaction::DEFAULT_COMPACT_TOOL_SCHEMA_BYTES;
 use compaction::compact_large_tool_schema;
 use traversal::DefinitionTraversal;
 use traversal::for_each_schema_child;
+use traversal::for_each_schema_child_mut;
 
 use jsonptr::PointerBuf;
 use serde_json::Value as JsonValue;
@@ -20,8 +21,8 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 const DEFINITION_TABLE_KEYS: [&str; 2] = ["$defs", "definitions"];
-const SCHEMA_CHILD_KEYS: [&str; 4] = ["items", "anyOf", "oneOf", "allOf"];
-const COMPOSITION_SCHEMA_KEYS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
+const SCHEMA_CHILD_KEYS: [&str; 5] = ["items", "anyOf", "oneOf", "allOf", "not"];
+const COMPOSITION_SCHEMA_KEYS: [&str; 4] = ["anyOf", "oneOf", "allOf", "not"];
 
 /// Responses only follows properties and items when selecting values to encrypt.
 pub fn has_encrypted_arguments(schema: &serde_json::Map<String, JsonValue>) -> bool {
@@ -150,7 +151,7 @@ fn has_composition_keyword(map: &serde_json::Map<String, JsonValue>) -> bool {
 /// Sanitize a JSON Schema (as serde_json::Value) so it can fit our limited
 /// schema representation. This function:
 /// - Ensures every typed schema object has a `"type"` when required.
-/// - Preserves explicit `anyOf`, `oneOf`, and `allOf`.
+/// - Preserves explicit `anyOf`, `oneOf`, `allOf`, and `not`.
 /// - Preserves `$ref` and reachable local `$defs` / `definitions`.
 /// - Collapses `const` into single-value `enum`.
 /// - Fills required child fields for object/array schema types, including
@@ -197,6 +198,17 @@ fn sanitize_json_schema(value: &mut JsonValue) -> Vec<PointerBuf> {
                 .into_iter()
                 .chain(["prefixItems", "additionalProperties"])
             {
+                if key == "not" {
+                    if let Some(negated) = map.get_mut(key) {
+                        prepare_negated_schema(negated);
+                        let round_trip = serde_json::from_value::<JsonSchema>(negated.clone())
+                            .and_then(|schema| serde_json::to_value(schema));
+                        if !round_trip.is_ok_and(|schema| schema == *negated) {
+                            map.remove(key);
+                        }
+                    }
+                    continue;
+                }
                 if let Some(value) = map.get_mut(key)
                     && !(key == "additionalProperties" && value.is_boolean())
                 {
@@ -250,6 +262,46 @@ fn sanitize_json_schema(value: &mut JsonValue) -> Vec<PointerBuf> {
         _ => {}
     }
     inferred_types
+}
+
+// Only apply equivalent rewrites beneath not. In particular, keep unknown
+// keywords visible for the round trip and avoid inferring a type.
+fn prepare_negated_schema(value: &mut JsonValue) {
+    match value {
+        JsonValue::Bool(true) => *value = json!({}),
+        JsonValue::Bool(false) => *value = json!({"not": {}}),
+        JsonValue::Array(values) => values.iter_mut().for_each(prepare_negated_schema),
+        JsonValue::Object(map) => {
+            if !map.contains_key("enum")
+                && let Some(const_value) = map.remove("const")
+            {
+                map.insert("enum".to_string(), JsonValue::Array(vec![const_value]));
+            }
+            for_each_schema_child_mut(
+                map,
+                DefinitionTraversal::Include,
+                &mut prepare_negated_schema,
+            );
+        }
+        _ => {}
+    }
+}
+
+// Historical tool declarations may carry boolean subschemas that JsonSchema
+// cannot deserialize. Remove not before normalizing their remaining keywords.
+pub(super) fn drop_schema_negation(value: &mut JsonValue) {
+    match value {
+        JsonValue::Array(values) => values.iter_mut().for_each(drop_schema_negation),
+        JsonValue::Object(map) => {
+            map.remove("not");
+            for_each_schema_child_mut(
+                map,
+                DefinitionTraversal::Include,
+                &mut drop_schema_negation,
+            );
+        }
+        _ => {}
+    }
 }
 
 fn ensure_default_children_for_schema_types(

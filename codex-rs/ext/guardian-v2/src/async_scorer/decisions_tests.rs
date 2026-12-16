@@ -490,6 +490,44 @@ async fn cancelling_a_decisions_request_releases_thread_capacity() {
     drop(permit);
 }
 
+#[test]
+fn adapter_hydrates_saved_evidence_without_mutating_snapshot_and_fails_on_missing() {
+    const URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6V8AAAAASUVORK5CYII=";
+    let home = tempfile::tempdir().unwrap();
+    let saved = codex_protocol::saved_image::externalize(
+        URL,
+        &home.path().join("missing-original.png"),
+        home.path(),
+    )
+    .unwrap()
+    .unwrap();
+    let rubric = ContentItem::InputText {
+        text: "Classify risk.".into(),
+    };
+    let evidence: ResponseItem = serde_json::from_value(json!({
+        "type":"message","role":"user","content":[{
+            "type":"input_image", "saved_image": match &saved {
+                ImageReference::Saved { saved_image } => saved_image,
+                _ => panic!("saved reference expected"),
+            }
+        }]
+    }))
+    .unwrap();
+    let snapshot = evidence.clone();
+    let body = request_body(&rubric, std::slice::from_ref(&evidence)).unwrap();
+    assert_eq!(body["input"][0]["content"][0]["image_url"], URL);
+    assert!(!body.to_string().contains("saved_image"));
+    assert_eq!(evidence, snapshot);
+    let ImageReference::Saved { saved_image } = saved else {
+        unreachable!()
+    };
+    std::fs::remove_file(&saved_image.saved_path).unwrap();
+    assert_eq!(
+        request_body(&rubric, &[evidence]),
+        Err(DecisionsError::UnsupportedImage)
+    );
+}
+
 #[tokio::test]
 async fn decisions_reuses_saved_runtime_and_isolates_an_identical_explicit_key()
 -> anyhow::Result<()> {

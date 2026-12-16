@@ -39,6 +39,7 @@ impl CodexThread {
                     reply,
                 })),
                 trace,
+                owner_stop: false,
                 turn_extension_init: None,
                 parent_turn_id: None,
                 root_turn_id: None,

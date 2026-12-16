@@ -10,7 +10,6 @@ use codex_guardian_context::HistoryTruncation;
 use codex_guardian_context::REQUEST_TOKENS_BOUNDARIES;
 use codex_guardian_context::REQUEST_TOKENS_METRIC;
 use codex_guardian_context::RequestBudget;
-use codex_guardian_context::effective_input_token_limit;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
@@ -49,9 +48,15 @@ pub(super) fn estimate_request_tokens(request: &ResponsesApiRequest) -> usize {
     let metadata = serde_json::to_vec(&(&request.tools, &request.text))
         .map(|bytes| TruncationPolicy::Bytes(bytes.len()).token_budget())
         .unwrap_or(usize::MAX);
+    // Cutex fork: top-level instructions (provider `instructions_field`) count like input.
+    let instructions = request
+        .instructions
+        .as_ref()
+        .map_or(0, |text| TruncationPolicy::Bytes(text.len()).token_budget());
     usize::try_from(input)
         .unwrap_or(usize::MAX)
         .saturating_add(metadata)
+        .saturating_add(instructions)
 }
 
 /// Restores originals lost during this review, then checks the complete request.
@@ -63,7 +68,10 @@ pub(crate) async fn prepare_prompt(
     metadata: &crate::responses_metadata::CodexResponsesMetadata,
 ) -> CodexResult<()> {
     let model = &step.settings.model_info;
-    let maximum = effective_input_token_limit(model, step.turn.config.model_context_window)
+    let maximum = step
+        .turn
+        .config
+        .guardian_input_token_limit(model)
         .saturating_sub(INPUT_TOKEN_MARGIN);
     let history = session.clone_history().await;
     let history_version = history.history_version();

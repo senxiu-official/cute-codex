@@ -73,6 +73,35 @@ fn prompt_with_image_outputs(detail: Option<ImageDetail>) -> Prompt {
     }
 }
 
+#[test]
+fn request_copy_omits_legacy_empty_user_items_and_keeps_media_and_tool_results() {
+    let mut prompt = prompt_with_image_outputs(/*detail*/ None);
+    let ResponseItem::Message { content, .. } = &mut prompt.input[0] else {
+        unreachable!();
+    };
+    content.remove(0);
+    let original_items = prompt.input.clone();
+    for content in [vec![], vec![codex_protocol::models::input_text(" \n\t")]] {
+        prompt.input.insert(
+            0,
+            ResponseItem::Message {
+                status: None,
+                encrypted_content: None,
+                id: None,
+                role: "user".to_string(),
+                content,
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            },
+        );
+    }
+
+    let saved_items = prompt.input.clone();
+    let model_info = model_info_from_slug("k3.1-pro");
+    assert_eq!(prompt.get_formatted_input_for_request(&model_info), original_items);
+    assert_eq!(prompt.input, saved_items);
+}
+
 #[test_case::test_case(Some(ImageDetail::Original), Some(ImageDetail::High); "original")]
 #[test_case::test_case(Some(ImageDetail::High), Some(ImageDetail::High); "high")]
 #[test_case::test_case(Some(ImageDetail::Auto), Some(ImageDetail::Auto); "auto")]
@@ -115,6 +144,7 @@ fn serializes_text_verbosity_when_set() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input,
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),
@@ -164,6 +194,7 @@ fn serializes_text_schema_with_strict_format() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input,
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),
@@ -227,6 +258,7 @@ fn omits_text_when_not_set() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input,
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),
@@ -253,6 +285,7 @@ fn serializes_flex_service_tier_when_set() {
     let req = ResponsesApiRequest {
         request_country: Default::default(),
         model: "gpt-5.4".to_string(),
+        instructions: None,
         input: vec![],
         tools: Some(empty_tools().into()),
         tool_choice: "auto".to_string(),

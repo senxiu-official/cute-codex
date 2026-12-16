@@ -87,7 +87,7 @@ pub(super) async fn revert(
         .history_base
         .is_none()
         .then_some(current_rollout.rollout_id);
-    let history_base = lineage
+    let (history_base, retained_displays) = lineage
         .read_with_fallback(store, |mut lineage| async move {
             for segment in &mut lineage.segments {
                 if Some(segment.rollout_id()) == standalone_rollout_id {
@@ -110,7 +110,15 @@ pub(super) async fn revert(
                 )
                 .await?;
             }
-            paginated_fork::history_base_at_boundary(store, thread_id, boundary, &lineage).await
+            let history_base =
+                paginated_fork::history_base_at_boundary(store, thread_id, boundary, &lineage)
+                    .await?;
+            let retained_displays = super::presentation_retention::suffix(
+                &lineage,
+                history_base.map_or(0, |base| base.end_ordinal_exclusive),
+            )
+            .await?;
+            Ok((history_base, retained_displays))
         })
         .await?;
 
@@ -133,6 +141,10 @@ pub(super) async fn revert(
     )
     .await?;
     let replacement_path = recorder.rollout_path().to_path_buf();
+    recorder
+        .record_canonical_items(&retained_displays)
+        .await
+        .map_err(thread_store_io_error)?;
     recorder.persist().await.map_err(thread_store_io_error)?;
     recorder.shutdown().await.map_err(thread_store_io_error)?;
 

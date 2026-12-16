@@ -68,6 +68,9 @@ impl Prompt {
         model_info: &ModelInfo,
     ) -> Vec<ResponseItem> {
         let mut input = self.input.clone();
+        // Older compaction snapshots can contain empty placeholders where
+        // user media was omitted. Skip them on replay without editing history.
+        input.retain(|item| !is_empty_user_message(item));
         normalize_image_details(&mut input, model_info);
         input
     }
@@ -84,6 +87,18 @@ pub(crate) fn provider_allows_service_tier(
             .service_tiers
             .iter()
             .any(|tier| tier.id == service_tier)
+}
+
+pub(crate) fn is_empty_user_message(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::Message { role, content, encrypted_content: None, .. }
+            if role == "user" && content.iter().all(|part| match part {
+                ContentItem::InputText { text } | ContentItem::OutputText { text, .. } =>
+                    text.trim().is_empty(),
+                ContentItem::InputImage { .. } | ContentItem::InputAudio { .. } => false,
+            })
+    )
 }
 
 fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {

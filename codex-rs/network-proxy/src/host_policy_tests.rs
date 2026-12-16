@@ -207,3 +207,27 @@ async fn local_and_remote_approvals_preserve_review_precedence_and_recheck_dns()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unavailable_exec_rules_block_static_allow_and_remote_export() -> Result<()> {
+    let mut config = NetworkProxyConfig::default();
+    config.set_allowed_domains(vec!["8.8.8.8".into()]);
+    let allowed = network_proxy_state_for_policy(config.clone());
+    assert_eq!(
+        allowed.host_blocked("8.8.8.8", 443).await?,
+        HostBlockDecision::Allowed
+    );
+    config.exec_policy_load_error = Some("private.rules:2: parse error".into());
+    assert!(
+        crate::RemoteNetworkProxyConfig::from_effective_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("private.rules:2")
+    );
+    let blocked = network_proxy_state_for_policy(config);
+    assert_eq!(
+        blocked.host_blocked("8.8.8.8", 443).await?,
+        HostBlockDecision::Blocked(HostBlockReason::Denied)
+    );
+    Ok(())
+}

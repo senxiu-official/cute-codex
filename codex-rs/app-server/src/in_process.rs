@@ -464,7 +464,8 @@ pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHand
     if let Ok(Some(err)) = check_execpolicy_for_warnings(&args.config.config_layer_stack).await {
         let (path, range) = crate::exec_policy_warning_location(&err);
         args.config_warnings.push(ConfigWarningNotification {
-            summary: "Error parsing rules; custom rules not applied.".to_string(),
+            summary: "Error parsing rules; operations that require these rules are blocked."
+                .to_string(),
             details: Some(err.to_string()),
             path,
             range,
@@ -627,6 +628,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
         let mut processor_handle = tokio::spawn(async move {
             let (startup_warnings_tx, mut startup_warnings_rx) = mpsc::unbounded_channel();
             let processor = Arc::new(MessageProcessor::new(MessageProcessorArgs {
+                external_input_binding: None,
                 cloud_skill_provider: None,
                 outgoing: Arc::clone(&processor_outgoing),
                 analytics_events_client,

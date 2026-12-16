@@ -27,6 +27,7 @@
 
 use codex_login::AuthOwner;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
@@ -91,7 +92,9 @@ use codex_protocol::auth::AuthMode;
 
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
+use codex_protocol::config_types::ToolSchemaCompat;
 use codex_protocol::config_types::Verbosity as VerbosityConfig;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::ToolResultBody;
 use codex_protocol::openai_models::ModelInfo;
@@ -106,8 +109,10 @@ use codex_protocol::protocol::W3cTraceContext;
 use codex_rollout_trace::InferenceTraceAttempt;
 use codex_rollout_trace::InferenceTraceContext;
 use codex_tools::ToolSpec;
+use codex_tools::apply_tool_schema_compat;
 use codex_tools::create_tools_json_for_responses_lite;
 use codex_tools::create_tools_raw_json_for_responses_api;
+use codex_tools::normalize_tool_json_strict;
 use eventsource_stream::Event;
 use eventsource_stream::EventStreamError;
 use futures::StreamExt;
@@ -137,6 +142,7 @@ use crate::context::BaseInstructionsFragment;
 use crate::context::ContextualUserFragment;
 use crate::cyber_access_program;
 use crate::feedback_tags;
+use crate::request_image_budget::{self, RequestImageBudget};
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::subagent_header_value;
@@ -164,6 +170,7 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result;
+use codex_protocol::openai_models::InputModality;
 use codex_response_debug_context::extract_response_debug_context;
 use codex_response_debug_context::extract_response_debug_context_from_api_error;
 use codex_response_debug_context::telemetry_api_error_message;
@@ -233,6 +240,7 @@ struct ModelClientState {
     cached_websocket_session: StdMutex<WebsocketSession>,
     /// Last full tool list used for sampling, retained across turns and connection resets.
     last_inference_tools: StdMutex<Option<Arc<[ToolSpec]>>>,
+    previous_request_fingerprint: StdMutex<Option<crate::request_fingerprint::Previous>>,
 }
 
 impl std::fmt::Debug for ModelClientState {
@@ -376,6 +384,9 @@ pub struct ModelClient {
     executed_tool_calls: Option<ExecutedToolCalls>,
     // Resolved once when the session is created, like other session feature flags.
     api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
+    /// Lowering applied to tool parameter schemas when a request is built
+    /// (config `tool_schema_compat`; `Off` sends them unchanged).
+    tool_schema_compat: ToolSchemaCompat,
     required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
     pub(crate) prediction_source: Option<Arc<PredictionSource>>,
 }
@@ -395,6 +406,7 @@ pub struct ModelClient {
 /// the previous turn's sticky-routing token into the next turn, which violates the client/server
 /// contract and can cause routing bugs.
 pub struct ModelClientSession {
+    external_input_attempt: bool,
     client: ModelClient,
     websocket_session: WebsocketSession,
     /// Turn state for sticky routing.
@@ -414,6 +426,8 @@ pub struct ModelClientSession {
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
 pub(crate) struct ResponsesHttpExecutor<'a> {
     client: &'a ModelClient,
+    /// ExternalInput sampling: one request, no auth-recovery retry.
+    external_input_attempt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -500,6 +514,7 @@ fn responses_request_properties_mismatch(
 ) -> Option<&'static str> {
     let ResponsesApiRequest {
         model: previous_model,
+        instructions: previous_instructions,
         input: _,
         tools: previous_tools,
         tool_choice: previous_tool_choice,
@@ -519,6 +534,7 @@ fn responses_request_properties_mismatch(
     } = previous;
     let ResponsesApiRequest {
         model: current_model,
+        instructions: current_instructions,
         input: _,
         tools: current_tools,
         tool_choice: current_tool_choice,
@@ -541,6 +557,8 @@ fn responses_request_properties_mismatch(
     // referenced by `previous_response_id`.
     let reason = if previous_model != current_model {
         "model_changed"
+    } else if previous_instructions != current_instructions {
+        "instructions_changed"
     } else if previous_tools != current_tools {
         "tools_changed"
     } else if previous_tool_choice != current_tool_choice {
@@ -714,6 +732,7 @@ impl ModelClient {
                 agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
                 last_inference_tools: StdMutex::new(None),
+                previous_request_fingerprint: StdMutex::new(None),
             }),
             agent_identity_policy,
             prompt_cache_key_policy: PromptCacheKey::default(),
@@ -728,9 +747,15 @@ impl ModelClient {
             executed_tool_calls: None,
             api_key_cyber_access_programs:
                 cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+            tool_schema_compat: ToolSchemaCompat::Off,
             required_cyber_access_programs: None,
             prediction_source: None,
         }
+    }
+
+    pub fn with_tool_schema_compat(mut self, tool_schema_compat: ToolSchemaCompat) -> Self {
+        self.tool_schema_compat = tool_schema_compat;
+        self
     }
 
     pub(crate) fn with_executed_tool_calls(mut self, recorder: ExecutedToolCalls) -> Self {
@@ -851,6 +876,7 @@ impl ModelClient {
             websocket_session.auth_owner = auth_owner;
         }
         ModelClientSession {
+            external_input_attempt: false,
             client: self.clone(),
             websocket_session,
             turn_state: Arc::new(OnceLock::new()),
@@ -1135,7 +1161,7 @@ impl ModelClient {
                 .with_telemetry(Some(request_telemetry));
 
         let payload = ApiMemorySummarizeInput {
-            model: model_info.slug.clone(),
+            model: model_info.request_model().to_string(),
             raw_memories,
             reasoning: effort
                 .map(|effort| model_info.resolve_reasoning_effort(effort))
@@ -1270,6 +1296,15 @@ impl ModelClient {
         include_internal: bool,
     ) -> Result<ResponsesApiRequest> {
         let mut input = prompt.get_formatted_input_for_request(model_info);
+        if matches!(
+            responses_metadata.request_kind,
+            Some(CodexResponsesRequestKind::Compaction(_))
+        ) && self.request_image_budget().is_some()
+        {
+            // Saved images can be identified without accessing the original file.
+            request_image_budget::omit_compaction_images(&mut input);
+        }
+        codex_protocol::saved_image::hydrate_response_items(&mut input)?;
         if !self.reasoning_effort_override_enabled(model_info) {
             // Unsupported models and disabled overrides must also accept saved history.
             // Filter only the request copy; persisted history remains unchanged.
@@ -1288,6 +1323,23 @@ impl ModelClient {
             });
         }
         let is_openai = self.state.provider.info().is_openai();
+        // Strict providers also validate tool declarations loaded through history.
+        let request_tools = apply_tool_schema_compat(&prompt.tools, self.tool_schema_compat);
+        if self.tool_schema_compat == ToolSchemaCompat::Strict {
+            for item in &mut input {
+                match item {
+                    ResponseItem::ToolSearchOutput { tools, .. } => {
+                        tools.iter_mut().for_each(normalize_tool_json_strict);
+                    }
+                    ResponseItem::AdditionalTools { tools, .. } => {
+                        Arc::make_mut(tools)
+                            .iter_mut()
+                            .for_each(normalize_tool_json_strict);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
         let mut prefix = Vec::new();
         let replay_tool = responses_metadata.guardian_replay_tool.as_deref();
@@ -1304,8 +1356,8 @@ impl ModelClient {
                 && !input
                     .iter()
                     .any(|item| matches!(item, ResponseItem::AdditionalTools { .. }));
-            if !prompt.tools.is_empty() || needs_activation {
-                let tools = create_tools_json_for_responses_lite(prompt.tools.iter())?;
+            if !request_tools.is_empty() || needs_activation {
+                let tools = create_tools_json_for_responses_lite(request_tools.iter())?;
                 prefix.push(ResponseItem::AdditionalTools {
                     id: Some(request_ids.id_by_content("at", &serde_json::to_vec(&tools)?)),
                     role: "developer".to_string(),
@@ -1316,9 +1368,16 @@ impl ModelClient {
                 .map(|declaration| guardian_replay_tools(declaration, input.iter()))
                 .transpose()?
         } else {
-            Some(create_tools_raw_json_for_responses_api(&prompt.tools)?.into())
+            Some(create_tools_raw_json_for_responses_api(&request_tools)?.into())
         };
-        if !prompt.base_instructions.text.is_empty() {
+        // Cutex fork (D4): a provider that rejects developer-message instructions keeps the
+        // pre-0.162 top-level `instructions` field. Responses Lite always uses input messages.
+        let instructions_field =
+            !model_info.use_responses_lite && self.state.provider.capabilities().instructions_field;
+        let mut top_level_instructions = None;
+        if instructions_field && !prompt.base_instructions.text.is_empty() {
+            top_level_instructions = Some(prompt.base_instructions.text.clone());
+        } else if !prompt.base_instructions.text.is_empty() {
             let mut instructions = ContextualUserFragment::into(BaseInstructionsFragment(
                 prompt.base_instructions.text.clone(),
             ));
@@ -1353,6 +1412,7 @@ impl ModelClient {
                     *encrypted_function_args = None;
                 }
             }
+            Self::project_unpaired_external_events_for_strict_responses(&mut input);
         }
         let reasoning = self.build_reasoning(model_info, effort, summary);
         let stream_options = (self.state.concurrent_reasoning_summaries_enabled
@@ -1405,7 +1465,8 @@ impl ModelClient {
         }
         let client_metadata = responses_metadata.client_metadata(include_internal);
         let request = ResponsesApiRequest {
-            model: model_info.slug.clone(),
+            model: model_info.request_model().to_string(),
+            instructions: top_level_instructions,
             input,
             tools,
             tool_choice: "auto".to_string(),
@@ -1436,12 +1497,41 @@ impl ModelClient {
         Ok(())
     }
 
+    fn project_unpaired_external_events_for_strict_responses(input: &mut [ResponseItem]) {
+        for item in input {
+            if let ResponseItem::FunctionCallOutput {
+                id,
+                call_id: None,
+                name: Some(name),
+                namespace: Some(namespace),
+                output,
+                ..
+            } = item
+                && name == "external_event"
+                && namespace == "external"
+                && let Some(text) = output.text_content()
+            {
+                *item = ResponseItem::Message {
+                    id: id.clone(),
+                    role: "user".to_string(),
+                    content: vec![ContentItem::InputText {
+                        text: text.to_string(),
+                    }],
+                    phase: None,
+                    encrypted_content: None,
+                    status: None,
+                    internal_chat_message_metadata_passthrough: None,
+                };
+            }
+        }
+    }
+
     fn prepare_response_items_for_request(&self, input: &mut [ResponseItem]) {
         for item in input {
             // A provider can echo a bare reserved prefix or return an opaque ID.
             if item
                 .id()
-                .is_some_and(|id| id.allocation().is_none() && !id.is_prefixed())
+                .is_some_and(|id| (id.allocation().is_none() && !id.is_prefixed()) || id.len() > 64)
             {
                 item.set_id(/*new_id*/ None);
             }
@@ -1451,17 +1541,69 @@ impl ModelClient {
         }
     }
 
+    fn prepare_http_function_call_outputs(&self, input: &mut Vec<ResponseItem>) {
+        if self.state.provider.info().is_openai() {
+            return;
+        }
+
+        // HTTP replays the input window in order. A call in a discarded window
+        // cannot pair with an output in the current request.
+        let mut calls = HashSet::new();
+        let mut dropped = 0;
+        input.retain(|item| match item {
+            ResponseItem::FunctionCall { call_id, .. }
+            | ResponseItem::LocalShellCall {
+                call_id: Some(call_id),
+                ..
+            } => {
+                if !call_id.is_empty() {
+                    calls.insert(call_id.clone());
+                }
+                true
+            }
+            ResponseItem::FunctionCallOutput { call_id, .. } => {
+                let paired = call_id.as_ref().is_some_and(|id| calls.contains(id));
+                dropped += usize::from(!paired);
+                paired
+            }
+            _ => true,
+        });
+        if dropped > 0 {
+            warn!(
+                dropped,
+                "Omitted unpaired function outputs from a Responses HTTP request"
+            );
+        }
+    }
+
     /// Returns whether the Responses-over-WebSocket transport is active for this session.
     ///
     /// WebSocket use is controlled by provider capability and session-scoped fallback state.
     pub fn responses_websocket_enabled(&self) -> bool {
         if !self.state.provider.info().supports_websockets
             || self.state.disable_websockets.load(Ordering::Relaxed)
+            // A configured byte budget applies to complete HTTP requests.
+            // Incremental WebSocket frames reuse history held upstream.
+            || self.request_image_budget().is_some()
         {
             return false;
         }
 
         true
+    }
+
+    pub(crate) fn request_image_budget(&self) -> Option<RequestImageBudget> {
+        RequestImageBudget::for_provider(self.state.provider.info())
+    }
+
+    pub(crate) fn compaction_input_modalities(&self, model: &ModelInfo) -> Vec<InputModality> {
+        let mut modalities = model.input_modalities.clone();
+        // Keep attachment references through prompt normalization so the
+        // budgeted summary receives identifiers even on a text-only model.
+        if self.request_image_budget().is_some() && !modalities.contains(&InputModality::Image) {
+            modalities.push(InputModality::Image);
+        }
+        modalities
     }
 
     /// Returns auth + provider configuration resolved from the current session auth state.
@@ -1794,6 +1936,10 @@ impl ModelClientSession {
         self.websocket_session.continuation_reset_reason = Some(reason);
     }
 
+    pub(crate) fn set_external_input_attempt(&mut self, enabled: bool) {
+        self.external_input_attempt = enabled;
+    }
+
     pub(crate) fn inference_tools_changed(&self, tools: &Arc<[ToolSpec]>) -> bool {
         let previous = self
             .client
@@ -1808,7 +1954,15 @@ impl ModelClientSession {
 
 impl<'a> ResponsesHttpExecutor<'a> {
     pub(crate) fn new(client: &'a ModelClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            external_input_attempt: false,
+        }
+    }
+
+    fn with_external_input_attempt(mut self, enabled: bool) -> Self {
+        self.external_input_attempt = enabled;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1966,12 +2120,12 @@ impl ModelClientSession {
             .map_err(|error| provider.map_api_error(error))?;
             let responses_headers = self
                 .client
-                .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
+                .responses_headers(client_setup.auth.as_ref(), model_info.request_model());
             let mut websocket_metadata = responses_metadata.clone();
             websocket_metadata.routing_hint = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
                 &responses_headers,
-                &model_info.slug,
+                model_info.request_model(),
                 model_info
                     .service_tier_for_request(service_tier.clone())
                     .as_deref(),
@@ -2175,11 +2329,17 @@ impl ResponsesHttpExecutor<'_> {
             .map(AuthManager::unauthorized_recovery);
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
+        let image_budget = self.client.request_image_budget();
+        let mut retried_without_older_images = false;
         loop {
-            let client_setup = self
+            let mut client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            if self.external_input_attempt {
+                // The transport iterates 0..=max_attempts: zero means one request.
+                client_setup.api_provider.retry.max_attempts = 0;
+            }
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
@@ -2192,14 +2352,26 @@ impl ResponsesHttpExecutor<'_> {
                 .include_internal_metadata(&client_setup.api_provider);
             let responses_headers = self
                 .client
-                .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
+                .responses_headers(client_setup.auth.as_ref(), model_info.request_model());
             let result_body_destination = sampling_result_destination(
                 &client_setup,
                 include_internal && self.client.captures_result_bodies(),
                 &responses_headers,
             );
             tracing::Span::current().record("api.path", "/responses");
-            let transport = client_setup.http_transport("/responses")?;
+            let (transport, redirect_observed) =
+                client_setup.http_transport_with_redirect_tracking("/responses")?;
+            let transport = if self.external_input_attempt {
+                // The normal HTTP and sampling retry loops stay disabled for
+                // claimed mail. Only a connection that never reached HTTP may
+                // be re-established; output, tools and receipts are not replayed.
+                transport.with_connect_retries(
+                    redirect_observed,
+                    self.client.state.provider.info().request_max_retries(),
+                )
+            } else {
+                transport
+            };
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -2262,6 +2434,8 @@ impl ResponsesHttpExecutor<'_> {
             )?;
             self.client
                 .validate_required_cyber_access_program(request.access_programs)?;
+            self.client
+                .prepare_http_function_call_outputs(&mut request.input);
             let history_ids = inference_trace.stripped_output_ids(&request.input);
             self.client
                 .prepare_response_items_for_request(&mut request.input);
@@ -2294,7 +2468,7 @@ impl ResponsesHttpExecutor<'_> {
             let interceptors = crate::model_request::prepare(
                 &self.client.request_contributors,
                 &thread_id,
-                &model_info.slug,
+                model_info.request_model(),
                 kind,
                 &mut request.client_metadata,
             );
@@ -2306,6 +2480,14 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
+            request_image_budget::prepare(
+                &mut request,
+                image_budget,
+                retried_without_older_images,
+            )?;
+            let has_older_images = !retried_without_older_images
+                && !self.external_input_attempt
+                && request_image_budget::has_older_images(&request.input);
             // Validate each Core dispatch, including after auth recovery. HTTP retries
             // and redirects are part of the same in-flight request.
             if let Some(prediction) = &self.client.prediction_source {
@@ -2317,19 +2499,33 @@ impl ResponsesHttpExecutor<'_> {
                     )
                     .await?;
             }
+            let fingerprint_route =
+                ResponsesConnectionKey::new(&client_setup.api_provider, client_setup.auth_revision);
+            let mut request_fingerprint = None;
             let client = ApiResponsesClient::new(
                 transport,
                 with_default_stream_exclusions(client_setup.api_provider),
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
-            options.tool_results = self.client.sampling_result_bodies(
-                responses_metadata,
-                result_body_destination.as_ref(),
-                &request.input,
-            );
+            // Private result-body injection happens after the public request
+            // is encoded. Skip it when the provider has a hard wire budget.
+            if image_budget.is_none() {
+                options.tool_results = self.client.sampling_result_bodies(
+                    responses_metadata,
+                    result_body_destination.as_ref(),
+                    &request.input,
+                );
+            }
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
+                    request_fingerprint = crate::request_fingerprint::observe(
+                        &self.client.state.previous_request_fingerprint,
+                        fingerprint_route,
+                        client_setup.auth_owner.clone(),
+                        "responses_http",
+                        wire,
+                    );
                     inference_trace_attempt.record_started(
                         wire.clone(),
                         self.client
@@ -2350,14 +2546,37 @@ impl ResponsesHttpExecutor<'_> {
                         client: Arc::clone(&self.client.state),
                         interceptors,
                         continuation: None,
+                        request_fingerprint,
                     });
                 }
+                Err(ApiError::Transport(
+                    transport @ TransportError::Http {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        ..
+                    },
+                )) => {
+                    let debug = extract_response_debug_context(&transport);
+                    let err = request_image_budget::too_large(debug.request_id.clone());
+                    inference_trace_attempt.record_failed(
+                        &err,
+                        debug.request_id.as_deref(),
+                        /*output_items*/ &[],
+                    );
+                    // At this point the server rejected the HTTP request
+                    // before the caller could see any model output.
+                    if has_older_images {
+                        retried_without_older_images = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
                 Err(ApiError::Transport(unauthorized_transport))
-                    if self
-                        .client
-                        .state
-                        .provider
-                        .is_recoverable_auth_error(&unauthorized_transport) =>
+                    if !self.external_input_attempt
+                        && self
+                            .client
+                            .state
+                            .provider
+                            .is_recoverable_auth_error(&unauthorized_transport) =>
                 {
                     let response_debug_context =
                         extract_response_debug_context(&unauthorized_transport);
@@ -2452,7 +2671,7 @@ impl ModelClientSession {
                 .include_internal_metadata(&client_setup.api_provider);
             let responses_headers = self
                 .client
-                .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
+                .responses_headers(client_setup.auth.as_ref(), model_info.request_model());
             let result_body_destination = sampling_result_destination(
                 &client_setup,
                 include_internal && self.client.captures_result_bodies(),
@@ -2690,7 +2909,7 @@ impl ModelClientSession {
             let interceptors = crate::model_request::prepare(
                 &self.client.request_contributors,
                 &thread_id,
-                &model_info.slug,
+                model_info.request_model(),
                 kind,
                 &mut ws_payload.client_metadata,
             );
@@ -2745,12 +2964,23 @@ impl ModelClientSession {
                 result_body_destination.as_ref(),
                 payload.input,
             );
+            let fingerprint_route = self.websocket_session.connection_key.clone();
+            let mut request_fingerprint = None;
             let stream_result = websocket_connection
                 .stream_request_with_observer(
                     ws_request,
                     self.websocket_session.connection_reused(),
                     Some(Arc::clone(&self.turn_state)),
                     |wire| {
+                        if !warmup && let Some(route) = fingerprint_route {
+                            request_fingerprint = crate::request_fingerprint::observe(
+                                &self.client.state.previous_request_fingerprint,
+                                route,
+                                self.websocket_session.auth_owner.clone(),
+                                "responses_websocket",
+                                wire,
+                            );
+                        }
                         inference_trace_attempt.record_started(
                             wire.clone(),
                             self.client
@@ -2805,6 +3035,7 @@ impl ModelClientSession {
                 client: Arc::clone(&self.client.state),
                 interceptors,
                 continuation: Some(last_response_tx),
+                request_fingerprint,
             };
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
@@ -2969,7 +3200,7 @@ impl ModelClientSession {
         let wire_api = self.client.state.provider.info().wire_api;
         match wire_api {
             WireApi::Responses => {
-                if self.client.responses_websocket_enabled() {
+                if !self.external_input_attempt && self.client.responses_websocket_enabled() {
                     let request_trace = current_span_w3c_trace_context();
                     match self
                         .stream_responses_websocket(
@@ -2990,6 +3221,7 @@ impl ModelClientSession {
                 }
 
                 ResponsesHttpExecutor::new(&self.client)
+                    .with_external_input_attempt(self.external_input_attempt)
                     .stream_responses_http(
                         &self.turn_state,
                         /*expected_auth_owner*/ None,
@@ -3152,6 +3384,7 @@ pub(crate) struct OpenedModelResponse {
     client: Arc<ModelClientState>,
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     continuation: Option<oneshot::Sender<LastResponse>>,
+    request_fingerprint: Option<crate::request_fingerprint::RequestId>,
 }
 
 impl OpenedModelResponse {
@@ -3186,6 +3419,14 @@ impl OpenedModelResponse {
         } else {
             self.stream.boxed()
         };
+        let request_fingerprint = self.request_fingerprint;
+        let provider_stream = provider_stream.inspect(move |event| {
+            if let (Some(fingerprint), Ok(ResponseEvent::Completed { token_usage, .. })) =
+                (&request_fingerprint, event)
+            {
+                fingerprint.completed(token_usage.as_ref());
+            }
+        }).boxed();
         let events = crate::model_request::intercept_stream(provider_stream, self.interceptors);
         let mut stream = map_response_events(
             request_id,

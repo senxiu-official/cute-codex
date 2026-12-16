@@ -312,12 +312,16 @@ async fn run_compact_task_inner_impl(
     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
     // request tracking) survives retries within this compact turn.
     let mut client_session = sess.services.model_client.new_session();
+    let input_modalities = sess
+        .services
+        .model_client
+        .compaction_input_modalities(turn_context.model_info());
     let compaction_response = loop {
         // Clone is required because of the loop
         let mut turn_input = history
             .clone()
             .for_prompt_annotated(
-                &turn_context.model_info().input_modalities,
+                &input_modalities,
                 sess.services.image_store.as_ref(),
             )
             .await;
@@ -350,6 +354,10 @@ async fn run_compact_task_inner_impl(
             cyber_access_program: turn_context.cyber_access_program,
             ..Default::default()
         };
+        if crate::context_shadow::enabled() {
+            let formatted = prompt.get_formatted_input_for_request(&step_context.settings.model_info);
+            crate::context_shadow::measure(&sess, &formatted, "local_compaction").await;
+        }
         let responses_metadata = sess
             .compaction_responses_metadata(&step_context, compaction_metadata)
             .await;
@@ -426,8 +434,17 @@ async fn run_compact_task_inner_impl(
         get_last_assistant_message_from_turn(history_snapshot.raw_items()).unwrap_or_default()
     };
     let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
-
-    let mut new_history = build_compacted_history(&history_snapshot, &summary_text);
+    let retained_external_inputs = sess
+        .external_input_items_retained_by_compaction(&turn_context.sub_id)
+        .await;
+    let mut new_history = build_compacted_history_with_external_inputs(
+        &ActiveInputContext::from_history(&history_snapshot),
+        history_snapshot.annotated_items(),
+        &summary_text,
+        COMPACT_USER_MESSAGE_MAX_TOKENS,
+        &history_snapshot.file_audio_durations,
+        &retained_external_inputs,
+    );
     if let Some(summary_item) = new_history.last_mut() {
         // This replacement history skips `record_conversation_items`; only the appended summary
         // belongs to this compaction turn.
@@ -647,12 +664,80 @@ pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUser
         .collect()
 }
 
-fn annotated_user_messages(
-    items: &[ResponseItemEnvelope],
-) -> impl DoubleEndedIterator<Item = (usize, CompactedUserMessage<'_>)> {
-    items.iter().enumerate().filter_map(|(position, envelope)| {
-        let message = compacted_user_message(&envelope.item, envelope.metadata.as_ref())?;
-        Some((position, message))
+fn annotated_compaction_inputs<'a>(
+    items: &'a [ResponseItemEnvelope],
+    retained_external_inputs: &'a [ResponseItem],
+) -> impl DoubleEndedIterator<Item = (usize, CompactedUserMessage<'a>)> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(move |(position, envelope)| {
+            let message = if let Some(canonical) =
+                retained_external_input(&envelope.item, retained_external_inputs)
+            {
+                CompactedUserMessage {
+                    message: external_input_text(canonical)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    original: canonical,
+                    harness_metadata: envelope.metadata.as_ref(),
+                }
+            } else {
+                compacted_user_message(&envelope.item, envelope.metadata.as_ref())?
+            };
+            Some((position, message))
+        })
+}
+
+/// cutex delivers inputs (delegation asks, agent messages) as canonical ExternalInput items:
+/// standalone `external_event` function outputs in the `external` namespace.
+pub(crate) fn is_external_input_item(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::FunctionCallOutput {
+            call_id: None,
+            name: Some(name),
+            namespace: Some(namespace),
+            ..
+        } if name == "external_event" && namespace == "external"
+    )
+}
+
+fn external_input_text(item: &ResponseItem) -> Option<&str> {
+    match item {
+        ResponseItem::FunctionCallOutput { output, .. } if is_external_input_item(item) => {
+            output.text_content()
+        }
+        _ => None,
+    }
+}
+
+/// Returns the canonical copy of `item` when it is an ExternalInput item compaction retains.
+/// Matches by item id, or by exact output when the id is absent; the canonical copy replaces a
+/// history copy that context-window trimming may have shortened.
+pub(crate) fn retained_external_input<'a>(
+    item: &ResponseItem,
+    retained_external_inputs: &'a [ResponseItem],
+) -> Option<&'a ResponseItem> {
+    let ResponseItem::FunctionCallOutput { id, output, .. } = item else {
+        return None;
+    };
+    if !is_external_input_item(item) {
+        return None;
+    }
+    retained_external_inputs.iter().find(|canonical| {
+        let ResponseItem::FunctionCallOutput {
+            id: canonical_id,
+            output: canonical_output,
+            ..
+        } = canonical
+        else {
+            return false;
+        };
+        match (id, canonical_id) {
+            (Some(id), Some(canonical_id)) => id == canonical_id,
+            _ => output == canonical_output,
+        }
     })
 }
 
@@ -716,6 +801,11 @@ pub(crate) fn insert_initial_context_before_last_real_user_or_summary(
             last_real_user_index = Some(i);
             break;
         }
+        // A retained ExternalInput item is the turn's real input (cutex ask or message).
+        if is_external_input_item(&item.item) {
+            last_real_user_index = Some(i);
+            break;
+        }
         // Compaction summaries are encoded as user messages, so track both:
         // the last real user message (preferred insertion point) and the last
         // user-message-like item (fallback summary insertion point).
@@ -774,6 +864,24 @@ fn build_compacted_history_with_limit(
     max_tokens: usize,
     audio_durations: &FileAudioDurations,
 ) -> Vec<ResponseItemEnvelope> {
+    build_compacted_history_with_external_inputs(
+        active,
+        items,
+        summary_text,
+        max_tokens,
+        audio_durations,
+        &[],
+    )
+}
+
+fn build_compacted_history_with_external_inputs(
+    active: &ActiveInputContext<'_>,
+    items: &[ResponseItemEnvelope],
+    summary_text: &str,
+    max_tokens: usize,
+    audio_durations: &FileAudioDurations,
+    retained_external_inputs: &[ResponseItem],
+) -> Vec<ResponseItemEnvelope> {
     // An injected user message can qualify under both budgets. Its position
     // identifies the occurrence even if another message has the same client ID.
     let mut selected = retained_client_items(
@@ -784,11 +892,27 @@ fn build_compacted_history_with_limit(
     );
     if max_tokens > 0 {
         let mut remaining = max_tokens;
-        for (position, message) in annotated_user_messages(items).rev() {
+        for (position, message) in
+            annotated_compaction_inputs(items, retained_external_inputs).rev()
+        {
             if remaining == 0 {
                 break;
             }
             let tokens = approx_token_count(&message.message);
+            if is_external_input_item(message.original) {
+                // Canonical external input must stay byte-identical to its ledger entry.
+                if tokens <= remaining {
+                    selected.insert(
+                        position,
+                        ResponseItemEnvelope {
+                            item: message.original.clone(),
+                            metadata: message.harness_metadata.cloned(),
+                        },
+                    );
+                    remaining = remaining.saturating_sub(tokens);
+                }
+                continue;
+            }
             let ResponseItem::Message {
                 id,
                 content,
@@ -829,7 +953,7 @@ fn build_compacted_history_with_limit(
                 // Select text and its annotations by the same source index.
                 // Do not clone discarded images/audio or infer their text's source.
                 let metadata = internal_chat_message_metadata_passthrough.as_ref();
-                let mut parts: Vec<_> = crate::event_mapping::user_input_parts(content)
+                let parts: Vec<_> = crate::event_mapping::user_input_parts(content)
                     .filter_map(|(index, part)| {
                         let ContentItem::InputText { text } = part else {
                             return None;
@@ -847,16 +971,12 @@ fn build_compacted_history_with_limit(
                         Some(AnnotatedContent::text(text, kind, source))
                     })
                     .collect();
-                if parts.is_empty() {
-                    // Preserve the existing empty-text fallback for media-only input.
-                    parts.push(AnnotatedContent::new(
-                        ContentItem::InputText {
-                            text: String::new(),
-                        },
-                        ContentItemKind("unknown".to_string()),
-                    ));
-                }
                 set_annotated_content(&mut item, truncate_annotated_text(parts, remaining));
+            }
+            // The source rollout still retains the attachment. A text-only
+            // history projection of media without a caption adds no context.
+            if crate::client_common::is_empty_user_message(&item) {
+                continue;
             }
             if tokens > remaining
                 && let Some(metadata) = &mut harness_metadata

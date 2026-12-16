@@ -21,6 +21,9 @@ impl ExecPolicyManager {
         snapshot: &InheritedExecPolicy,
         stack: &ConfigLayerStack,
     ) -> CodexResult<Self> {
+        if let Some(error) = snapshot.policy.load_error() {
+            return Err(CodexErr::InvalidRequest(error.to_owned()));
+        }
         if !stack.ignore_user_and_project_exec_policy_rules()
             || !policy_files(stack)
                 .await

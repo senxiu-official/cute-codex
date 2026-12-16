@@ -31,6 +31,10 @@ impl SessionTask for CompactTask {
         _input: Vec<TurnInput>,
         cancellation_token: CancellationToken,
     ) -> SessionTaskResult {
+        session
+            .ensure_external_input_policy_allows_sampling()
+            .await
+            .map_err(|error| codex_protocol::error::CodexErr::InvalidRequest(error.to_string()))?;
         let _profile_guard = ctx.turn_timing_state.begin_compaction();
         let _compaction_span = tracing::trace_span!(
             "codex.compaction",

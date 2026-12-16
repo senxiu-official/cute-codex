@@ -314,6 +314,31 @@ impl Session {
         {
             self.services.mcp_runtime.quiesce_ema().await;
         }
+        if matches!(outcome, ConfigRefreshOutcome::Published)
+            && !matches!(scope, RuntimeConfigRefresh::Mcp)
+        {
+            match self.services.exec_policy.reload().await {
+                Ok(true) => {
+                    self.refresh_managed_network_proxy_for_current_permission_profile()
+                        .await
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let detail = crate::exec_policy::format_exec_policy_error_with_source(&err);
+                    let message = format!(
+                        "Execution rules reload failed; keeping the previous policy: {detail}"
+                    );
+                    warn!("{message}");
+                    self.send_event_raw(codex_protocol::protocol::Event {
+                        id: super::INITIAL_SUBMIT_ID.to_owned(),
+                        msg: codex_protocol::protocol::EventMsg::Warning(
+                            codex_protocol::protocol::WarningEvent { message },
+                        ),
+                    })
+                    .await;
+                }
+            }
+        }
         self.emit_config_changed_contributors(previous_config.as_ref(), new_config.as_ref());
         self.schedule_mcp_prewarm();
         self.refresh_hooks(config).await;

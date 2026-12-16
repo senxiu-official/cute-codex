@@ -414,6 +414,14 @@ fn test_request<'a>(
 }
 
 #[cfg(unix)]
+fn sandbox_transform_request(cwd: &PathUri, sandbox: SandboxType) -> SandboxTransformRequest<'_> {
+    SandboxTransformRequest {
+        selection: SandboxSelection::Explicit(sandbox),
+        ..test_request(cwd, &PermissionProfile::Disabled)
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn windows_token_filesystem_helper_is_unavailable_on_unix() {
     let cwd = PathUri::from_abs_path(&AbsolutePathBuf::current_dir().expect("current dir"));

@@ -142,7 +142,15 @@ fn sync_rejects_linked_state_before_changing_acls() -> Result<()> {
             if link_kind == "hardlink" {
                 fs::hard_link(&victim, &path)?;
             } else {
-                std::os::windows::fs::symlink_file(&victim, &path)?;
+                let linked = std::os::windows::fs::symlink_file(&victim, &path);
+                if linked
+                    .as_ref()
+                    .is_err_and(|error| error.raw_os_error() == Some(1314))
+                {
+                    eprintln!("Skipping symlink case: Windows symlink privilege unavailable");
+                    continue;
+                }
+                linked?;
             }
             let error = unsafe {
                 sync_persistent_deny_read_acls(

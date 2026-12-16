@@ -20,6 +20,20 @@ use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::CopySid;
 use windows_sys::Win32::Security::GetLengthSid;
 use windows_sys::Win32::Security::LookupAccountNameW;
+
+#[cfg(test)]
+pub(crate) fn current_test_account_name() -> Result<String> {
+    use windows_sys::Win32::NetworkManagement::NetManagement::{DNLEN, UNLEN};
+    use windows_sys::Win32::Security::Authentication::Identity::{GetUserNameExW, NameSamCompatible};
+
+    // Some test launchers omit USERDOMAIN and USERNAME.
+    let mut account = [0; (DNLEN + UNLEN + 2) as usize];
+    let mut length = account.len() as u32;
+    if !unsafe { GetUserNameExW(NameSamCompatible, account.as_mut_ptr(), &mut length) } {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(String::from_utf16(&account[..length as usize])?)
+}
 use windows_sys::Win32::Security::SID_NAME_USE;
 use windows_sys::Win32::System::Diagnostics::Debug::FORMAT_MESSAGE_ALLOCATE_BUFFER;
 use windows_sys::Win32::System::Diagnostics::Debug::FORMAT_MESSAGE_FROM_SYSTEM;

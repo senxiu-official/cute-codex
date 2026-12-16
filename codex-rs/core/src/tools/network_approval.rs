@@ -1323,6 +1323,10 @@ pub(crate) fn execution_network_proxy(
     registration_id: &str,
     fallback_policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
 ) -> Result<Option<NetworkProxy>, ToolError> {
+    let exec_policy = session.services.exec_policy.current();
+    if let Some(error) = exec_policy.load_error() {
+        return Err(ToolError::Rejected(error.to_owned()));
+    }
     let controller = turn.config.permissions.network.as_ref();
     let owner_spec = network_policy
         .map(|policy| {
@@ -1331,7 +1335,7 @@ pub(crate) fn execution_network_proxy(
                 controller,
                 policy,
                 permission_profile,
-                session.services.exec_policy.current().as_ref(),
+                exec_policy.as_ref(),
                 environment.map_or(
                     codex_network_proxy::LocalBindingPolicy::DefaultFalse,
                     |environment| {

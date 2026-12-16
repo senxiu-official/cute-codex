@@ -338,6 +338,40 @@ enable_request_compression = false
 }
 
 #[tokio::test]
+async fn cold_resume_with_unavailable_exec_rules() -> Result<()> {
+    let responses = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let home = TempDir::new()?;
+    mock_responses_config(&responses.uri()).write(home.path())?;
+    let thread_id = create_fake_rollout(
+        home.path(),
+        "2025-01-05T12-00-00",
+        "2025-01-05T12:00:00Z",
+        "private cold resume fixture",
+        Some("mock_provider"),
+        /*git_info*/ None,
+    )?;
+    let rules = home.path().join("rules");
+    std::fs::create_dir_all(&rules)?;
+    std::fs::write(rules.join("malformed.rules"), "prefix_rule(")?;
+
+    let mut client = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let request = client
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            exclude_turns: true,
+            ..Default::default()
+        })
+        .await?;
+    let response: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, client.read_response(request)).await??;
+    assert_eq!(response.thread.id, thread_id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_cold_resumes_overlap() -> Result<()> {
     let responses = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;

@@ -1060,3 +1060,40 @@ async fn environment_local_binding_preserves_explicit_denials_and_inherits_omitt
     }
     Ok(())
 }
+
+#[test]
+fn unavailable_exec_rules_suspend_configured_proxy_and_allow_recovery() -> anyhow::Result<()> {
+    let mut config = NetworkProxyConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    config.set_allowed_domains(vec!["8.8.8.8".into()]);
+    let spec = NetworkProxySpec::from_config_and_constraints(
+        config,
+        None,
+        &PermissionProfile::workspace_write(),
+    )?;
+    let error = "private.rules:2: invalid input";
+    let unavailable = Policy::empty().with_load_error(error.into());
+    let restricted = spec.with_exec_policy_network_rules(&unavailable)?;
+    assert_eq!(
+        restricted
+            .runtime_config()
+            .exec_policy_load_error
+            .as_deref(),
+        Some(error)
+    );
+    assert!(
+        codex_network_proxy::RemoteNetworkProxyConfig::from_effective_config(
+            &restricted.runtime_config()
+        )
+        .is_err()
+    );
+    let recovered = restricted.with_exec_policy_network_rules(&Policy::empty())?;
+    assert_eq!(recovered.runtime_config().exec_policy_load_error, None);
+    assert_eq!(
+        recovered.runtime_config().allowed_domains(),
+        Some(vec!["8.8.8.8".to_string()])
+    );
+    Ok(())
+}

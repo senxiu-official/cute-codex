@@ -67,6 +67,10 @@ impl<T> Pending<T> {
         Some(entry.value)
     }
 
+    pub(in crate::session) fn is_empty(&self) -> bool {
+        self.entries().is_empty()
+    }
+
     pub(in crate::session) fn clear(&self) {
         let entries = std::mem::take(&mut *self.entries());
         drop(entries);

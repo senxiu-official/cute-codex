@@ -64,6 +64,7 @@ pub use auth::RefreshTokenError;
 pub use auth::RequestAuthChange;
 pub use auth::UnauthorizedRecovery;
 pub use auth::WorkloadIdentityAccount;
+pub use auth::configure_auth_file;
 pub use auth::default_client;
 pub use auth::enforce_login_restrictions;
 pub use auth::is_workload_identity_selected;
@@ -75,6 +76,8 @@ pub use auth::login_with_bedrock_api_key;
 pub use auth::logout;
 pub use auth::logout_with_revoke;
 pub use auth::oauth_client_id;
+pub use auth::open_profile_installation_id;
+pub use auth::profile_installation_enabled;
 pub use auth::read_codex_access_token_from_env;
 pub use auth::read_openai_api_key_from_env;
 pub use auth::save_auth;
@@ -84,6 +87,7 @@ pub use oauth::OAuthDeviceCodePrompt;
 pub use outbound_proxy::AuthRouteConfig;
 pub use token_data::TokenData;
 
+pub use auth::explicit_auth_file_selected;
 // Existing inference-gateway names continue to refer to the same grant manager.
 pub use oauth_session::OAuthLoginControl as GatewayLoginControl;
 pub use oauth_session::OAuthSessionConfig as GatewayAuthConfig;

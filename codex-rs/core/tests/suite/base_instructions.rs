@@ -352,3 +352,76 @@ async fn model_switches_refresh_the_window_base_across_compaction_and_restart() 
     }
     Ok(())
 }
+
+#[test_case(false; "stored model base")]
+#[test_case(true; "explicit base")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_legacy_base_switches_to_astra(explicit_base: bool) -> Result<()> {
+    use codex_protocol::models::BASE_INSTRUCTIONS_DEFAULT;
+
+    skip_if_no_network!(Ok(()));
+    skip_if_remote!(Ok(()), "the test reads a host rollout");
+    let server = MockServer::start().await;
+    let astra = "gpt-6.2-astra";
+    let builder = |explicit: bool| {
+        test_codex()
+            .with_model(MODEL)
+            .with_history_mode(Some(ThreadHistoryMode::Legacy))
+            .with_config(move |config| {
+                let mut models = codex_models_manager::bundled_models_response()
+                    .unwrap()
+                    .models;
+                models.retain(|m| m.slug == astra);
+                models.push(managed_model(MODEL, BASE_INSTRUCTIONS_DEFAULT));
+                config.model_catalog = Some(ModelsResponse { models });
+                config.base_instructions = explicit.then(|| BASE_INSTRUCTIONS_DEFAULT.to_owned());
+                config.update_plan_enabled = true;
+                config.features.disable(Feature::IncrementalTools).unwrap();
+            })
+    };
+    let initial = builder(false).build_with_auto_env(&server).await?;
+    send_turn(&initial, &server, "store the legacy model base").await?;
+    initial.codex.shutdown_and_wait().await?;
+    let path = initial.codex.rollout_path().expect("rollout path");
+    let read_meta = || -> Result<String> {
+        for line in std::fs::read_to_string(&path)?.lines() {
+            let record: serde_json::Value = serde_json::from_str(line)?;
+            if record["type"] == "session_meta" {
+                assert_eq!(
+                    record["payload"]["base_instructions"]["text"],
+                    BASE_INSTRUCTIONS_DEFAULT
+                );
+                assert_eq!(
+                    record["payload"]["base_instructions"]["provenance"],
+                    json!({"type": "model", "model": MODEL})
+                );
+                return Ok(line.to_owned());
+            }
+        }
+        anyhow::bail!("missing stored model base")
+    };
+    let persisted = read_meta()?;
+    let resumed = builder(explicit_base)
+        .resume(&server, initial.home.clone(), path.clone())
+        .await?;
+    let request = switch_model(&resumed, &server, astra).await?;
+    let parts = request.message_input_texts("developer");
+    let base_visible = parts.iter().any(|s| s == BASE_INSTRUCTIONS_DEFAULT)
+        || request.body_json()["instructions"].as_str() == Some(BASE_INSTRUCTIONS_DEFAULT);
+    let template = parts
+        .iter()
+        .find(|s| s.starts_with("<model_switch>"))
+        .expect("current model template");
+    assert_eq!(base_visible, explicit_base);
+    if explicit_base {
+        // The explicit base also supplies the model-switch template during catalog resolution.
+        assert!(template.contains(BASE_INSTRUCTIONS_DEFAULT));
+    } else {
+        assert!(!template.contains("an applicable policy"));
+        assert_eq!(template.matches("a binding permission requirement").count(), 2);
+        assert!(template.contains("When asking for approval, briefly explain the action"));
+    }
+    resumed.codex.shutdown_and_wait().await?;
+    assert_eq!(read_meta()?, persisted);
+    Ok(())
+}

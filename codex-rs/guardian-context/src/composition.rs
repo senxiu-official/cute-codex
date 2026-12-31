@@ -124,6 +124,10 @@ impl SectionContent {
                     image: ImageReference::Inline { image_url },
                     ..
                 } => image_url.len(),
+                ContentItem::InputImage {
+                    image: image @ ImageReference::Saved { .. },
+                    ..
+                } => crate::budget::image_reference_bytes(image),
                 ContentItem::InputAudio {
                     audio: AudioReference::Inline { audio_url },
                 } => audio_url.len(),
@@ -551,12 +555,11 @@ impl CollectedContext {
                             let content = match content {
                                 UserInput::Text { text, .. } => ContentItem::InputText { text },
                                 UserInput::Image {
-                                    image: ImageReference::Inline { image_url },
+                                    image:
+                                        image @ (ImageReference::Inline { .. }
+                                        | ImageReference::Saved { .. }),
                                     detail,
-                                } => ContentItem::InputImage {
-                                    image: ImageReference::Inline { image_url },
-                                    detail,
-                                },
+                                } => ContentItem::InputImage { image, detail },
                                 UserInput::Image {
                                     image: ImageReference::File { .. },
                                     ..

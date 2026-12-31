@@ -22,6 +22,7 @@ from .v2_all import EnvironmentConnectionNotification
 from .v2_all import ErrorNotification
 from .v2_all import ExternalAgentConfigImportCompletedNotification
 from .v2_all import ExternalAgentConfigImportProgressNotification
+from .v2_all import ExternalInputStatusChangedNotification
 from .v2_all import FileChangeOutputDeltaNotification
 from .v2_all import FileChangePatchUpdatedNotification
 from .v2_all import FsChangedNotification
@@ -43,6 +44,7 @@ from .v2_all import ModelReroutedNotification
 from .v2_all import ModelSafetyBufferingUpdatedNotification
 from .v2_all import ModelVerificationNotification
 from .v2_all import PlanDeltaNotification
+from .v2_all import PresentationAppendedNotification
 from .v2_all import ProcessExitedNotification
 from .v2_all import ProcessOutputDeltaNotification
 from .v2_all import ProjectChangedNotification
@@ -85,6 +87,7 @@ from .v2_all import ThreadStartedNotification
 from .v2_all import ThreadStatusChangedNotification
 from .v2_all import ThreadTokenUsageUpdatedNotification
 from .v2_all import ThreadUnarchivedNotification
+from .v2_all import ToolGateChangedNotification
 from .v2_all import TurnCompletedNotification
 from .v2_all import TurnDiffUpdatedNotification
 from .v2_all import TurnModerationMetadataNotification
@@ -110,6 +113,7 @@ KnownNotificationPayload: TypeAlias = (
     | ErrorNotification
     | ExternalAgentConfigImportCompletedNotification
     | ExternalAgentConfigImportProgressNotification
+    | ExternalInputStatusChangedNotification
     | FileChangeOutputDeltaNotification
     | FileChangePatchUpdatedNotification
     | FsChangedNotification
@@ -131,6 +135,7 @@ KnownNotificationPayload: TypeAlias = (
     | ModelSafetyBufferingUpdatedNotification
     | ModelVerificationNotification
     | PlanDeltaNotification
+    | PresentationAppendedNotification
     | ProcessExitedNotification
     | ProcessOutputDeltaNotification
     | ProjectChangedNotification
@@ -173,6 +178,7 @@ KnownNotificationPayload: TypeAlias = (
     | ThreadStatusChangedNotification
     | ThreadTokenUsageUpdatedNotification
     | ThreadUnarchivedNotification
+    | ToolGateChangedNotification
     | TurnCompletedNotification
     | TurnDiffUpdatedNotification
     | TurnModerationMetadataNotification
@@ -237,10 +243,12 @@ NOTIFICATION_MODELS: dict[str, type[KnownNotificationPayload]] = {
     "thread/deleted": ThreadDeletedNotification,
     "thread/environment/connected": EnvironmentConnectionNotification,
     "thread/environment/disconnected": EnvironmentConnectionNotification,
+    "thread/externalInput/statusChanged": ExternalInputStatusChangedNotification,
     "thread/goal/cleared": ThreadGoalClearedNotification,
     "thread/goal/updated": ThreadGoalUpdatedNotification,
     "thread/name/updated": ThreadNameUpdatedNotification,
     "thread/prediction/updated": ThreadPredictionUpdatedNotification,
+    "thread/presentation/appended": PresentationAppendedNotification,
     "thread/project/updated": ThreadProjectUpdatedNotification,
     "thread/queue/changed": ThreadQueueChangedNotification,
     "thread/readState/changed": ThreadReadStateChangedNotification,
@@ -263,6 +271,7 @@ NOTIFICATION_MODELS: dict[str, type[KnownNotificationPayload]] = {
     "thread/started": ThreadStartedNotification,
     "thread/status/changed": ThreadStatusChangedNotification,
     "thread/tokenUsage/updated": ThreadTokenUsageUpdatedNotification,
+    "thread/toolGate/changed": ToolGateChangedNotification,
     "thread/unarchived": ThreadUnarchivedNotification,
     "turn/completed": TurnCompletedNotification,
     "turn/diff/updated": TurnDiffUpdatedNotification,

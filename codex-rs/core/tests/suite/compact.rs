@@ -800,6 +800,78 @@ async fn summarize_context_three_requests_and_instructions(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_legacy_compaction_omits_empty_user_item_from_provider_request() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    use std::io::Write;
+
+    let server = start_mock_server().await;
+    let first = sse(vec![ev_assistant_message("m0", "ready"), ev_completed("r0")]);
+    let second = sse(vec![ev_assistant_message("m1", "continued"), ev_completed("r1")]);
+    let requests = mount_sse_sequence(&server, vec![first, second]).await;
+
+    let provider = non_openai_model_provider(&server);
+    let mut builder = test_codex().with_config(move |config| {
+        config.model_provider = provider;
+    });
+    let initial = builder.build(&server).await?;
+    initial
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "first turn".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&initial.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+    let rollout = initial.codex.rollout_path().expect("private rollout");
+    initial.codex.shutdown_and_wait().await?;
+
+    let legacy_checkpoint = json!({
+        "timestamp": "2026-01-01T00:00:00Z",
+        "type": "compacted",
+        "payload": {
+            "message": "",
+            "window_number": 1,
+            "replacement_history": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "retained text"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]}
+            ],
+            "replacement_history_metadata": [{}, {}]
+        }
+    });
+    {
+        let mut file = fs::OpenOptions::new().append(true).open(&rollout)?;
+        writeln!(file, "{legacy_checkpoint}")?;
+    }
+    let resumed = builder
+        .resume(&server, Arc::clone(&initial.home), rollout)
+        .await?;
+    resumed
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "retry".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&resumed.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+
+    let requests = requests.requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].body_json();
+    let user_text: Vec<_> = body["input"]
+        .as_array()
+        .expect("provider input")
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .flat_map(|item| item["content"].as_array().expect("user content"))
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    assert!(user_text.contains(&"retained text"));
+    assert!(user_text.contains(&"retry"));
+    assert!(user_text.iter().all(|text| !text.trim().is_empty()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_pre_compact_block_decision_does_not_block_compaction() {
     skip_if_no_network!();
 

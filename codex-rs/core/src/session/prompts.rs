@@ -129,6 +129,7 @@ impl<T> ReplyTo<T> {
                     answer,
                     _abandon: self.abandon,
                 })),
+                owner_stop: false,
                 turn_extension_init: None,
                 trace: None,
                 parent_turn_id: None,
@@ -179,8 +180,15 @@ impl QueuedAnswer {
 }
 
 impl Session {
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "publish the gate before releasing admission for the matched permission request"
+    )]
     pub(super) async fn reject_permission_paths(self: &Arc<Self>, id: Uuid, message: String) {
         let (interrupt, request) = {
+            // Follow external input admission's lock order. A stale callback must
+            // neither close the gate nor interrupt a replacement turn.
+            let mut external = self.external_input.lock().await;
             let active = self.active_turn.lock().await;
             let Some(serving) = active.as_ref() else {
                 return;
@@ -202,6 +210,12 @@ impl Session {
             });
             if !interrupt {
                 return;
+            }
+            if let Err(error) = self
+                .set_external_input_gate_locked(&mut external, /*paused*/ true, /*owner_stop*/ false)
+                .await
+            {
+                tracing::warn!(%error, "permission reply interruption gate could not be persisted; dispatch remains blocked");
             }
             (self.interrupt_task(active), request)
         };

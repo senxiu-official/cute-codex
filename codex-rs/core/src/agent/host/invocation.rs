@@ -227,6 +227,9 @@ pub(crate) async fn prepare(
         let cwd = turn.cwd.clone();
         let (exec_policy, exec_policy_source_requirements) =
             thread.session.services.exec_policy.snapshot();
+        if let Some(error) = exec_policy.load_error() {
+            return Err(CodexErr::InvalidRequest(error.to_owned()).into());
+        }
         Ok(PreparedChildContext {
             multi_agent_version: turn.multi_agent_version,
             originator: turn.originator.clone(),

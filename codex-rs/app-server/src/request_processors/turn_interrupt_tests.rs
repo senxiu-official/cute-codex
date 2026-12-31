@@ -169,6 +169,7 @@ async fn interrupt_reply_waits_for_the_requested_turn(queued: bool) -> anyhow::R
             .turn_start_inner(
                 request_id(1),
                 turn,
+                /*memory*/ None,
                 /*app_server_client_name*/ None,
                 /*app_server_client_version*/ None,
             )

@@ -174,6 +174,8 @@ async fn wait_for_websocket_request(
 fn start_params() -> ConversationStartParams {
     ConversationStartParams {
         client_managed_handoffs: false,
+        disable_turn_handoffs: false,
+        disable_transcript_history: false,
         delegation_ack_filler: None,
         flush_transcript_tail_on_session_end: false,
         codex_responses_as_items: false,

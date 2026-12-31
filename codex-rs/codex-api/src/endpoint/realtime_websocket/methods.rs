@@ -559,11 +559,23 @@ impl RealtimeWebsocketEvents {
     }
 
     pub async fn next_event(&self) -> Result<Option<RealtimeEvent>, ApiError> {
+        self.next_event_with_turn_handoffs_disabled(false).await
+    }
+
+    /// Drop disabled delegations before they consume the pending transcript
+    /// or become active handoffs. The policy is supplied on every reconnect.
+    pub async fn next_event_with_turn_handoffs_disabled(
+        &self,
+        disabled: bool,
+    ) -> Result<Option<RealtimeEvent>, ApiError> {
         if self.is_closed.load(Ordering::SeqCst) {
             return Ok(None);
         }
 
-        if let Some(event) = self.pending_events.lock().await.pop_front() {
+        while let Some(event) = self.pending_events.lock().await.pop_front() {
+            if disabled && matches!(event, RealtimeEvent::HandoffRequested(_)) {
+                continue;
+            }
             return Ok(Some(event));
         }
 
@@ -591,6 +603,9 @@ impl RealtimeWebsocketEvents {
             match msg {
                 Message::Text(text) => {
                     if let Some(mut event) = parse_realtime_event(&text, self.event_parser) {
+                        if disabled && matches!(event, RealtimeEvent::HandoffRequested(_)) {
+                            continue;
+                        }
                         self.update_active_transcript(&mut event).await;
                         debug!(bytes = text.len(), "realtime websocket parsed event");
                         return Ok(Some(event));
@@ -1473,6 +1488,53 @@ mod tests {
                 active_transcript: Vec::new(),
             }))
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_turn_handoffs_preserve_tail_and_exclude_delegation_input() {
+        let (tx_message, rx_message) = async_channel::unbounded();
+        let events = RealtimeWebsocketEvents {
+            rx_message,
+            pending_events: Arc::new(Mutex::new(VecDeque::new())),
+            transcript_state: RealtimeTranscriptState::default(),
+            event_parser: RealtimeEventParser::FramelessBidi,
+            is_closed: Arc::new(AtomicBool::new(false)),
+        };
+        let delegation = json!({
+            "type": "delegation.created",
+            "item": {"id": "d1", "type": "delegation", "target": "client",
+                "content": [{"type": "input_text", "text": "never enter this turn"}]}
+        });
+        for frame in [
+            json!({"type":"turn.done","turn":{"role":"user","transcript":"keep this"}}),
+            delegation.clone(),
+            json!({"type":"turn.done","turn":{"role":"assistant","transcript":"and this"}}),
+            delegation,
+        ] {
+            tx_message
+                .send(Ok(Message::Text(frame.to_string().into())))
+                .await
+                .unwrap();
+        }
+        drop(tx_message);
+        let next = || events.next_event_with_turn_handoffs_disabled(true);
+        assert!(matches!(
+            next().await.unwrap(),
+            Some(RealtimeEvent::InputTranscriptDone(_))
+        ));
+        assert!(matches!(
+            next().await.unwrap(),
+            Some(RealtimeEvent::OutputTranscriptDone(_))
+        ));
+        let tail = events.take_transcript_tail().await;
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].text, "keep this");
+        assert_eq!(tail[1].text, "and this");
+        // Control: exactly the same frame reaches the ordinary handoff path by default.
+        assert!(matches!(
+            events.next_event().await.unwrap(),
+            Some(RealtimeEvent::HandoffRequested(_))
+        ));
     }
 
     #[tokio::test]

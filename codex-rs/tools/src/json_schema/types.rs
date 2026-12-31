@@ -75,6 +75,8 @@ pub struct JsonSchema {
     pub one_of: Option<Box<[JsonSchema]>>,
     #[serde(rename = "allOf", skip_serializing_if = "Option::is_none")]
     pub all_of: Option<Box<[JsonSchema]>>,
+    #[serde(rename = "not", skip_serializing_if = "Option::is_none")]
+    pub negated: Option<Box<JsonSchema>>,
     #[serde(rename = "$defs", skip_serializing_if = "Option::is_none")]
     pub defs: Option<Box<BTreeMap<String, JsonSchema>>>,
     #[serde(skip_serializing_if = "Option::is_none")]

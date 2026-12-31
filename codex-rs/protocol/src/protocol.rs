@@ -188,6 +188,10 @@ pub struct W3cTraceContext {
 pub struct ConversationStartParams {
     /// Whether Codex response handoffs are managed through explicit client append calls.
     pub client_managed_handoffs: bool,
+    /// Drop inbound voice delegations before they can start or steer a turn.
+    pub disable_turn_handoffs: bool,
+    /// Keep this conversation out of thread history and turn inputs.
+    pub disable_transcript_history: bool,
     /// Whether a realtime V3 delegation produces an acknowledgement filler.
     /// `None` preserves the Realtime API's default behavior.
     pub delegation_ack_filler: Option<bool>,
@@ -1541,6 +1545,8 @@ pub struct EnvironmentConnectionEvent {
 #[ts(tag = "type")]
 #[strum(serialize_all = "snake_case")]
 pub enum EventMsg {
+    /// Durable thread-level display data, excluded from model context.
+    PresentationAppended(crate::presentation::PresentationAppended),
     /// Error while executing a submission
     Error(ErrorEvent),
 
@@ -3776,6 +3782,11 @@ impl WorldStateItem {
 /// latest durable baseline.
 #[derive(Serialize, Clone, Debug, PartialEq, JsonSchema, TS)]
 pub struct TurnContextItem {
+    /// Durable admission only, not evidence that any owner message was read.
+    /// Older readers ignore this optional field; model context never includes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner_input_batch: Option<OwnerInputBatchAdmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     /// Root turn that owns this turn's attribution, retained across recovery.
@@ -3817,6 +3828,12 @@ pub struct TurnContextItem {
     pub summary: Option<ReasoningSummaryConfig>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
+pub struct OwnerInputBatchAdmission {
+    pub thread_id: ThreadId,
+    pub client_ids: Vec<String>,
+}
+
 impl<'de> Deserialize<'de> for TurnContextItem {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -3824,6 +3841,7 @@ impl<'de> Deserialize<'de> for TurnContextItem {
     {
         #[derive(Deserialize)]
         struct Wire {
+            owner_input_batch: Option<OwnerInputBatchAdmission>,
             turn_id: Option<String>,
             root_turn_id: Option<String>,
             direct_only_tool_namespaces: Option<Vec<String>>,
@@ -3873,6 +3891,7 @@ impl<'de> Deserialize<'de> for TurnContextItem {
             }
         };
         Ok(Self {
+            owner_input_batch: wire.owner_input_batch,
             turn_id: wire.turn_id,
             root_turn_id: wire.root_turn_id,
             direct_only_tool_namespaces: wire.direct_only_tool_namespaces,

@@ -1,5 +1,6 @@
 //! Turn-scoped state, input waiters, and active turn metadata.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as SyncMutex;
@@ -34,6 +35,8 @@ use codex_protocol::protocol::TokenUsage;
 
 /// Metadata about the currently running turn.
 pub(crate) struct ActiveTurn {
+    pub(crate) maintenance_finalization:
+        Option<crate::session::maintenance_execution::FinalizationGuard>,
     /// The slot's owner, retained after its task detaches to emit the terminal event.
     pub(crate) turn_id: Option<String>,
     /// Set only after execution admission succeeds; retained through finishing.
@@ -70,6 +73,7 @@ pub(crate) enum MailboxDeliveryPhase {
 impl Default for ActiveTurn {
     fn default() -> Self {
         Self {
+            maintenance_finalization: None,
             turn_id: None,
             admitted: false,
             task: None,
@@ -129,6 +133,7 @@ pub(crate) struct TurnState {
     pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
     pending_dynamic_tools: HashMap<String, oneshot::Sender<DynamicToolCallResult>>,
     pub(crate) pending_input: TurnInputQueue,
+    pub(crate) controller_notices: BTreeMap<String, Option<String>>,
     mailbox_delivery_phase: MailboxDeliveryPhase,
     pub(crate) tool_calls: u64,
     pub(crate) has_memory_citation: bool,
@@ -209,6 +214,16 @@ impl Drop for ApprovalPrompt<'_> {
 }
 
 impl TurnState {
+    pub(crate) fn has_maintenance_pending_prompts(&self) -> bool {
+        !self
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            || !self.pending_elicitations.is_empty()
+            || !self.pending_dynamic_tools.is_empty()
+    }
+
     pub(crate) fn track_prompt<'a>(
         &self,
         network_events: Option<&'a async_channel::Sender<Event>>,

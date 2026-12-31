@@ -38,7 +38,11 @@ destination. A client that shuts down only its write side can still receive a re
 QUIC, ICMP, legacy Landlock, and procfs fallback are outside this mode.
 
 With PID isolation, the relay runs in the namespace's PID 1 process. When it
-exits, the kernel kills the remaining processes in the PID namespace.
+exits, the kernel kills the remaining processes in the PID namespace. The filtered
+reaper also watches an inherited pidfd for the outer launcher, so launcher death
+still terminates the namespace if bubblewrap loses its parent-death signal across
+exec. The command never inherits this descriptor. PID isolation requires kernel
+pidfd support (Linux 5.3 or newer) and fails closed if the descriptor cannot be opened.
 With PID inheritance, a supervisor runs the relay and the command as separate
 children. Cleanup depends on which process exits first.
 
@@ -164,3 +168,11 @@ commands that would enter the bubblewrap path.
 **Notes**
 
 - The CLI surface is `codex sandbox`; the host OS selects the sandbox backend.
+
+### r69 host compatibility note
+
+Isolated PID namespaces require `pidfd_open` (Linux 5.3+ and a host/container
+seccomp profile permitting that syscall). Startup checks this before namespace
+setup and fails closed with an explicit kernel/policy error. Older Docker seccomp
+profiles may block it even on a recent kernel. No command is launched and there
+is no automatic fallback to weaker process isolation.

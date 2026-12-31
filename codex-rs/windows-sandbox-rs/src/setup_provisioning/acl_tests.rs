@@ -150,7 +150,7 @@ fn lock_sandbox_dir_blocks_inherited_write_for_runner_files() {
             .expect("check inherited runner write and delete access")
         );
 
-        let real_user = std::env::var("USERNAME").unwrap_or_else(|_| "Administrators".to_string());
+        let real_user = crate::winutil::current_test_account_name().expect("resolve test account name");
         let payload = Payload {
             version: SETUP_VERSION,
             offline_username: String::new(),

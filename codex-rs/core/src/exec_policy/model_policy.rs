@@ -29,7 +29,7 @@ impl ExecPolicyManager {
         allow_prefix_rules: AllowPrefixRules,
     ) -> Arc<Policy> {
         let policy = self.current();
-        if allow_prefix_rules == AllowPrefixRules::Honor {
+        if allow_prefix_rules == AllowPrefixRules::Honor || policy.load_error().is_some() {
             return policy;
         }
 

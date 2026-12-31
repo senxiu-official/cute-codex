@@ -62,6 +62,9 @@ pub struct NetworkProxyConfig {
     /// Direct proxy configuration cannot change these requirements-only selectors.
     #[serde(skip)]
     pub review_domains: Vec<String>,
+    /// Runtime-only admission failure from the Native execution policy loader.
+    #[serde(skip)]
+    pub exec_policy_load_error: Option<String>,
     #[serde(default)]
     pub unix_sockets: Option<NetworkUnixSocketPermissions>,
     /// Omission is resolved for the selected sandbox; ordinary proxy execution defaults to false.
@@ -105,6 +108,7 @@ impl Default for NetworkProxyConfig {
             mode: NetworkMode::default(),
             domains: None,
             review_domains: Vec::new(),
+            exec_policy_load_error: None,
             unix_sockets: None,
             allow_local_binding: None,
             mitm: false,
@@ -671,6 +675,7 @@ mod tests {
                 mode: NetworkMode::Full,
                 domains: None,
                 review_domains: Vec::new(),
+                exec_policy_load_error: None,
                 unix_sockets: None,
                 allow_local_binding: None,
                 mitm: false,

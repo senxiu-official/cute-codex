@@ -1890,6 +1890,25 @@ pub struct ThreadReadResponse {
     pub read_state: Option<ThreadReadState>,
 }
 
+/// Read the persisted source prefix through the idle thread's latest complete turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadSameServiceBoundaryReadParams {
+    pub thread_id: String,
+    pub max_bytes: u32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadSameServiceBoundaryReadResponse {
+    pub thread_id: String,
+    pub source_rollout_items: u64,
+    pub through_turn_id: Option<String>,
+    pub truncated: bool,
+}
+
 /// Calling `thread/guardianReview` subscribes the connection to the thread.
 /// The subscription remains after the review completes, keeping the thread loaded
 /// until the client calls `thread/unsubscribe` or disconnects.
@@ -2221,6 +2240,11 @@ pub struct ThreadTimelineListParams {
 )]
 #[ts(tag = "type", rename_all = "camelCase", export_to = "v2/")]
 pub enum ThreadTimelineEntry {
+    Presentation {
+        #[ts(type = "number")]
+        position: u64,
+        item: codex_protocol::presentation::PresentationAppended,
+    },
     Item {
         #[ts(type = "number")]
         position: u64,
@@ -2318,6 +2342,11 @@ pub struct ThreadTokenUsage {
     // TODO(aibrahim): make this not optional
     #[ts(type = "number | null")]
     pub model_context_window: Option<i64>,
+    /// Number of completed auto-compact windows. Absent for runtimes that do
+    /// not provide an authoritative count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub compaction_count: Option<u64>,
 }
 
 impl From<CoreTokenUsageInfo> for ThreadTokenUsage {
@@ -2326,6 +2355,7 @@ impl From<CoreTokenUsageInfo> for ThreadTokenUsage {
             total: value.total_token_usage.into(),
             last: value.last_token_usage.into(),
             model_context_window: value.model_context_window,
+            compaction_count: None,
         }
     }
 }

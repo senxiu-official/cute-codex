@@ -14,6 +14,8 @@ pub use codex_app_server_remote_client::ConnectionId;
 #[allow(clippy::large_enum_variant)]
 pub enum OutgoingMessage {
     Request(ServerRequest),
+    /// Connection-local Cutex adapter request. Never a public/replayable approval.
+    MemoryWrite(codex_app_server_protocol::JSONRPCRequest),
     /// AppServerNotification is specific to the case where this is run as an
     /// "app server" as opposed to an MCP server.
     AppServerNotification(ServerNotificationEnvelope),

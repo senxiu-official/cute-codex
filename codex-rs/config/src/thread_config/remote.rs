@@ -201,6 +201,8 @@ fn model_provider_from_proto(
             .capabilities
             .map(|capabilities| ModelProviderCapabilities {
                 cyber_access_programs: capabilities.cyber_access_programs,
+                request_body_max_bytes: capabilities.request_body_max_bytes,
+                inline_image_max_bytes: capabilities.inline_image_max_bytes,
                 ..Default::default()
             }),
         project_id: provider.project_id,
@@ -258,6 +260,8 @@ fn model_provider_to_proto(
         auth: auth.map(model_provider_auth_to_proto),
         capabilities: capabilities.map(|capabilities| proto::ModelProviderCapabilities {
             cyber_access_programs: capabilities.cyber_access_programs,
+            request_body_max_bytes: capabilities.request_body_max_bytes,
+            inline_image_max_bytes: capabilities.inline_image_max_bytes,
         }),
         wire_api: proto_wire_api(wire_api).into(),
         query_params: query_params.map(proto_string_map),
@@ -482,6 +486,8 @@ mod tests {
             }),
             Some(ModelProviderCapabilities {
                 cyber_access_programs: Some(true),
+                request_body_max_bytes: Some(48 * 1024 * 1024),
+                inline_image_max_bytes: Some(20 * 1024 * 1024),
                 ..Default::default()
             }),
         ] {
@@ -526,6 +532,7 @@ mod tests {
                             usage_url: Some("http://127.0.0.1:8061/api/codex/usage/me".to_string()),
                             capabilities: Some(proto::ModelProviderCapabilities {
                                 cyber_access_programs: Some(true),
+                                ..Default::default()
                             }),
                             credential_file: None,
                             env_key: None,

@@ -340,6 +340,7 @@ fn compaction_with_empty_history() -> RolloutItem {
 
 fn rollout_context(turn_context: &TurnContext, model: &str) -> TurnContextItem {
     TurnContextItem {
+        owner_input_batch: None,
         turn_id: Some(turn_context.sub_id.clone()),
         root_turn_id: None,
         direct_only_tool_namespaces: None,

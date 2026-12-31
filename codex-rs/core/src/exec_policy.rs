@@ -289,6 +289,9 @@ pub(crate) struct ExecPolicyManager {
     policy: ArcSwap<Policy>,
     source_requirements: Option<Arc<RequirementsExecPolicy>>,
     update_lock: Semaphore,
+    // Shared live children use the owning thread's layers. Transported and isolated
+    // snapshots have no local rule source and must never import the receiver's files.
+    reload_source: Option<ConfigLayerStack>,
 }
 
 pub(crate) struct ExecApprovalRequest<'a> {
@@ -317,6 +320,7 @@ impl ExecPolicyManager {
             policy: ArcSwap::from(policy),
             source_requirements,
             update_lock: Semaphore::new(/*permits*/ 1),
+            reload_source: None,
         }
     }
 
@@ -327,10 +331,23 @@ impl ExecPolicyManager {
             tracing::warn!("failed to parse rules: {err}");
         }
         let source_requirements = config_stack.requirements().exec_policy.as_deref().cloned();
-        Ok(Self::from_snapshot(
-            Arc::new(policy),
-            source_requirements.map(Arc::new),
-        ))
+        let mut manager = Self::from_snapshot(Arc::new(policy), source_requirements.map(Arc::new));
+        manager.reload_source = Some(config_stack.clone());
+        Ok(manager)
+    }
+
+    pub(crate) async fn reload(&self) -> Result<bool, ExecPolicyError> {
+        let Some(stack) = &self.reload_source else {
+            return Ok(false);
+        };
+        let _guard = self
+            .update_lock
+            .acquire()
+            .await
+            .expect("policy semaphore is never closed");
+        let policy = load_exec_policy(stack).await?;
+        self.policy.store(Arc::new(policy));
+        Ok(true)
     }
 
     pub(crate) fn current(&self) -> Arc<Policy> {
@@ -406,6 +423,22 @@ impl ExecPolicyManager {
             &exec_policy_fallback,
             &match_options,
         );
+
+        if let Some(error) = exec_policy.load_error() {
+            let reason = if evaluation
+                .matched_rules
+                .iter()
+                .any(|m| is_policy_match(m) && m.decision() == Decision::Forbidden)
+            {
+                format!(
+                    "{error}; {}",
+                    derive_forbidden_reason(command, &evaluation, None)
+                )
+            } else {
+                error.to_owned()
+            };
+            return ExecApprovalRequirement::Forbidden { reason };
+        }
 
         let requested_amendment = if auto_amendment_allowed {
             derive_requested_execpolicy_amendment_from_prefix_rule(
@@ -740,7 +773,11 @@ pub(crate) async fn load_exec_policy_with_warning(
                 .exec_policy
                 .as_deref()
                 .map_or_else(Policy::empty, |policy| policy.as_ref().clone());
-            Ok((policy, Some(err)))
+            let message = format!(
+                "用户规则文件解析失败：{}。修好规则文件后重启该智能体的运行时。",
+                format_exec_policy_error_with_source(&err)
+            );
+            Ok((policy.with_load_error(message), Some(err)))
         }
         Err(err) => Err(err),
     }

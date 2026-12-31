@@ -92,6 +92,7 @@ impl UserMessageItem {
                     ImageReference::Inline { .. } => {
                         image_order.push(UserMessageImageKind::Inline);
                     }
+                    ImageReference::Saved { .. } => { /* Projected through local_images below. */ }
                     ImageReference::File { file_id } => {
                         image_order.push(UserMessageImageKind::File);
                         file_ids.push(file_id.clone());

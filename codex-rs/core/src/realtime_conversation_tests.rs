@@ -47,6 +47,8 @@ use tokio::sync::Mutex;
 fn websocket_start_params() -> ConversationStartParams {
     ConversationStartParams {
         client_managed_handoffs: false,
+        disable_turn_handoffs: false,
+        disable_transcript_history: false,
         delegation_ack_filler: None,
         flush_transcript_tail_on_session_end: false,
         codex_responses_as_items: false,
@@ -66,6 +68,33 @@ fn websocket_start_params() -> ConversationStartParams {
         transport: None,
         version: Some(RealtimeConversationVersion::V1),
     }
+}
+
+#[tokio::test]
+async fn live_only_session_uses_caller_prompt_and_never_flushes_or_routes_handoffs() {
+    let (sess, _turn, _events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::from_api_key("test-key"),
+            Vec::new(),
+            |config| {
+                config.experimental_realtime_ws_backend_prompt = Some("local override".into());
+            },
+        )
+        .await;
+    let mut params = websocket_start_params();
+    params.version = Some(RealtimeConversationVersion::V3);
+    params.prompt = Some(Some("talk only".into()));
+    params.flush_transcript_tail_on_session_end = true;
+    let regular = prepare_realtime_start(&sess, params.clone()).await.unwrap();
+    assert_eq!(regular.session_config.instructions, "local override");
+    assert!(regular.flush_transcript_tail_on_session_end);
+    assert!(!regular.disable_turn_handoffs);
+    params.disable_transcript_history = true;
+    let live = prepare_realtime_start(&sess, params).await.unwrap();
+    assert_eq!(live.session_config.instructions, "talk only");
+    assert!(!live.flush_transcript_tail_on_session_end);
+    assert!(live.disable_turn_handoffs);
+    assert!(live.client_managed_handoffs);
 }
 
 #[tokio::test]
@@ -253,6 +282,7 @@ async fn natural_close_finishes_before_successor_and_ignores_old_identity() {
         last_output: Arc::new(Mutex::new(None)),
         stream: Arc::new(Mutex::new(Default::default())),
         client_managed_handoffs: false,
+        disable_turn_handoffs: false,
         codex_responses_as_items: false,
         codex_response_item_prefix: None,
         backend_reasoning_status: false,
@@ -262,6 +292,7 @@ async fn natural_close_finishes_before_successor_and_ignores_old_identity() {
         event_parser: RealtimeEventParser::V1,
     };
     let connection = |identity, input_task, stop_token, session: &str| ConversationState {
+        disable_transcript_history: false,
         session_id: Some(session.to_owned()),
         sub_id: session.to_owned(),
         audio_tx: bounded(1).0,
@@ -536,6 +567,7 @@ async fn clears_active_handoff_explicitly() {
         last_output: Arc::new(Mutex::new(None)),
         stream: Arc::new(Mutex::new(Default::default())),
         client_managed_handoffs: false,
+        disable_turn_handoffs: false,
         codex_responses_as_items: false,
         codex_response_item_prefix: None,
         backend_reasoning_status: false,

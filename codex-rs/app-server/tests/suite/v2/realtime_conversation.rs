@@ -179,7 +179,9 @@ impl Respond for GatedSseResponse {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(gate_rx) = gate_rx {
-            let _ = gate_rx.recv();
+            // A failed assertion may tear down the server before dropping
+            // the gate sender. Never block a worker indefinitely on cleanup.
+            let _ = gate_rx.recv_timeout(DEFAULT_TIMEOUT);
         }
         responses::sse_response(self.response.clone())
     }
@@ -359,6 +361,7 @@ impl RealtimeE2eHarness {
         self.start_webrtc_realtime_with_codex_response_routing(
             offer_sdp,
             /*client_managed_handoffs*/ None,
+            /*disable_turn_handoffs*/ None,
             /*codex_responses_as_items*/ None,
             /*codex_response_handoff_mode*/ None,
             /*delegation_ack_filler*/ None,
@@ -374,6 +377,7 @@ impl RealtimeE2eHarness {
         self.start_webrtc_realtime_with_codex_response_routing(
             offer_sdp,
             /*client_managed_handoffs*/ None,
+            /*disable_turn_handoffs*/ None,
             /*codex_responses_as_items*/ Some(true),
             /*codex_response_handoff_mode*/ None,
             /*delegation_ack_filler*/ None,
@@ -386,6 +390,7 @@ impl RealtimeE2eHarness {
         &mut self,
         offer_sdp: &str,
         client_managed_handoffs: Option<bool>,
+        disable_turn_handoffs: Option<bool>,
         codex_responses_as_items: Option<bool>,
         codex_response_handoff_mode: Option<CodexResponseHandoffMode>,
         delegation_ack_filler: Option<bool>,
@@ -397,6 +402,8 @@ impl RealtimeE2eHarness {
             .mcp
             .send_thread_realtime_start_request(ThreadRealtimeStartParams {
                 client_managed_handoffs,
+                disable_turn_handoffs,
+                disable_transcript_history: None,
                 delegation_ack_filler,
                 flush_transcript_tail_on_session_end: None,
                 thread_id: self.thread_id.clone(),
@@ -460,6 +467,8 @@ impl RealtimeE2eHarness {
             .send_thread_realtime_start_request(ThreadRealtimeStartParams {
                 thread_id: self.thread_id.clone(),
                 client_managed_handoffs: None,
+                disable_turn_handoffs: None,
+                disable_transcript_history: None,
                 delegation_ack_filler: None,
                 flush_transcript_tail_on_session_end: None,
                 codex_response_item_prefix: codex_responses_as_items
@@ -500,6 +509,8 @@ impl RealtimeE2eHarness {
             .send_thread_realtime_start_request(ThreadRealtimeStartParams {
                 thread_id: self.thread_id.clone(),
                 client_managed_handoffs: None,
+                disable_turn_handoffs: None,
+                disable_transcript_history: None,
                 delegation_ack_filler: None,
                 flush_transcript_tail_on_session_end: None,
                 codex_response_item_prefix: None,
@@ -719,6 +730,8 @@ async fn realtime_conversation_streams_timeline_items() -> Result<()> {
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             thread_id: thread.thread.id.clone(),
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_responses_as_items: None,
@@ -919,6 +932,8 @@ async fn realtime_conversation_streams_v2_notifications() -> Result<()> {
     let start_request_id = mcp
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_responses_as_items: None,
@@ -1314,6 +1329,7 @@ async fn realtime_timeline_splits_accepted_steering_and_persists_promoted_artifa
         let request = harness
             .mcp
             .send_turn_steer_request(TurnSteerParams {
+                owner_carries: None,
                 thread_id: harness.thread_id.clone(),
                 input,
                 expected_turn_id,
@@ -1344,6 +1360,7 @@ async fn realtime_timeline_splits_accepted_steering_and_persists_promoted_artifa
     let steering_request = harness
         .mcp
         .send_turn_steer_request(TurnSteerParams {
+            owner_carries: None,
             thread_id: harness.thread_id.clone(),
             input: vec![V2UserInput::Text {
                 text: "Accepted steering".to_string(),
@@ -1512,6 +1529,8 @@ async fn realtime_start_can_skip_startup_context() -> Result<()> {
     let start_request_id = mcp
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_responses_as_items: None,
@@ -1610,6 +1629,8 @@ async fn realtime_text_output_modality_requests_text_output_and_final_transcript
     let start_request_id = mcp
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_responses_as_items: None,
@@ -1825,6 +1846,8 @@ async fn realtime_conversation_stop_emits_closed_notification(
     let start_request_id = mcp
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: Some(true),
             codex_responses_as_items: None,
@@ -2033,6 +2056,8 @@ async fn realtime_mode_uses_client_instructions_on_entry_and_exit() -> Result<()
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             thread_id: harness.thread_id.clone(),
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_responses_as_items: None,
@@ -2318,6 +2343,8 @@ async fn realtime_webrtc_start_emits_sdp_notification() -> Result<()> {
     let start_request_id = mcp
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_responses_as_items: None,
@@ -2546,6 +2573,8 @@ async fn existing_call_attaches_without_reinitializing_the_client_session(
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             thread_id: harness.thread_id.clone(),
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_response_item_prefix: None,
@@ -2642,6 +2671,8 @@ async fn existing_call_rejects_client_owned_session_configuration(option: &str) 
     let mut params = ThreadRealtimeStartParams {
         thread_id: harness.thread_id.clone(),
         client_managed_handoffs: None,
+        disable_turn_handoffs: None,
+        disable_transcript_history: None,
         delegation_ack_filler: None,
         flush_transcript_tail_on_session_end: None,
         codex_response_item_prefix: None,
@@ -2713,6 +2744,7 @@ async fn webrtc_v3_start_posts_live_session_and_joins_without_session_update() -
         .start_webrtc_realtime_with_codex_response_routing(
             "v=offer\r\n",
             /*client_managed_handoffs*/ None,
+            /*disable_turn_handoffs*/ None,
             /*codex_responses_as_items*/ None,
             /*codex_response_handoff_mode*/ None,
             /*delegation_ack_filler*/ Some(false),
@@ -2771,6 +2803,268 @@ async fn webrtc_v3_start_posts_live_session_and_joins_without_session_update() -
         "Frameless WebRTC sideband must not send a second session.update"
     );
 
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[test_matrix([ThreadHistoryMode::Paginated, ThreadHistoryMode::Legacy], [false, true])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webrtc_v3_live_only_captions_never_enter_history_or_turn_input(
+    mode: ThreadHistoryMode,
+    running: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = MockServer::start().await;
+    let (release, gate_rx) = mpsc::channel();
+    Mock::given(method("POST"))
+        .and(path_regex(".*/responses$"))
+        .respond_with(GatedSseResponse {
+            gate_rx: Mutex::new(Some(gate_rx)),
+            response: create_final_assistant_message_sse_response("Done.")?,
+        })
+        .mount(&server)
+        .await;
+    let long = "voice-chunk-".repeat(600);
+    let tail = "voice-tail";
+    let mut h = RealtimeE2eHarness::new_with_main_loop_responses_server_and_sandbox(
+        RealtimeTestVersion::V1,
+        server,
+        realtime_sideband(vec![open_realtime_sideband_connection(vec![vec![
+            json!({"type":"turn.done","turn":{"role":"user","transcript":long}}),
+            json!({"type":"delegation.created","item":{
+                "id":"ignored","type":"delegation","target":"client",
+                "content":[{"type":"input_text","text":"voice-delegation"}]
+            }}),
+            json!({"type":"turn.done","turn":{"role":"assistant","transcript":tail}}),
+        ]])]),
+        RealtimeTestSandbox::ReadOnly,
+    )
+    .await?;
+    let start = h
+        .mcp
+        .send_thread_start_request_with_auto_env(ThreadStartParams {
+            history_mode: Some(mode),
+            ..Default::default()
+        })
+        .await?;
+    let thread: ThreadStartResponse =
+        timeout(DEFAULT_TIMEOUT, h.mcp.read_response(start)).await??;
+    let id = thread.thread.id;
+    h.thread_id = id.clone();
+    if !running {
+        // An untouched thread has no readable history. Materialize an idle
+        // baseline of one user message and one completed assistant reply.
+        release.send(())?;
+        h.complete_turn("original text").await?;
+    }
+    let start = h
+        .mcp
+        .send_thread_realtime_start_request(ThreadRealtimeStartParams {
+            thread_id: id.clone(),
+            client_managed_handoffs: Some(true),
+            disable_turn_handoffs: Some(true),
+            disable_transcript_history: Some(true),
+            delegation_ack_filler: Some(false),
+            // An explicit legacy flush request must not defeat isolation.
+            flush_transcript_tail_on_session_end: Some(true),
+            codex_responses_as_items: None,
+            codex_response_item_prefix: None,
+            codex_response_handoff_mode: None,
+            backend_reasoning_status: false,
+            codex_response_handoff_channel_prefixes: None,
+            model: None,
+            output_modality: RealtimeOutputModality::Audio,
+            include_startup_context: Some(false),
+            initial_items: None,
+            realtime_start_instructions: Some("voice-start-only".into()),
+            realtime_end_instructions: Some("voice-end-only".into()),
+            prompt: Some(Some("talk only".into())),
+            realtime_session_id: Some("live-only-session".into()),
+            voice_session_id: None,
+            transport: Some(ThreadRealtimeStartTransport::Webrtc {
+                sdp: "v=offer\r\n".into(),
+            }),
+            version: Some(RealtimeConversationVersion::V3),
+        })
+        .await?;
+    let _: ThreadRealtimeStartResponse =
+        timeout(DEFAULT_TIMEOUT, h.mcp.read_response(start)).await??;
+    h.read_notification::<ThreadRealtimeStartedNotification>("thread/realtime/started")
+        .await?;
+    h.read_notification::<ThreadRealtimeSdpNotification>("thread/realtime/sdp")
+        .await?;
+    assert_call_create_multipart(
+        h.call_capture.single_request(),
+        "v=offer\r\n",
+        r#"{"delegation":{"ack_filler":false,"type":"client"},"instructions":"talk only","model":"gpt-live-1.1-codex"}"#,
+        "/v1/live",
+    )?;
+    if running {
+        let start = h
+            .mcp
+            .send_turn_start_request(TurnStartParams {
+                thread_id: id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: "original text".into(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            })
+            .await?;
+        let _: TurnStartResponse = timeout(DEFAULT_TIMEOUT, h.mcp.read_response(start)).await??;
+        h.read_notification::<ItemCompletedNotification>("item/completed")
+            .await?;
+    }
+    h.append_text(id.clone(), "drive sideband").await?;
+    for expected in [long.as_str(), tail] {
+        let caption = h
+            .read_notification::<ThreadRealtimeTranscriptDoneNotification>(
+                "thread/realtime/transcript/done",
+            )
+            .await?;
+        assert_eq!(caption.text, expected);
+    }
+    // The second caption is an ordered barrier after the >4 KiB chunk. Check
+    // again at Closed while the original text turn is still blocked on its SSE.
+    for hangup in [false, true] {
+        if hangup {
+            let stop = h
+                .mcp
+                .send_thread_realtime_stop_request(ThreadRealtimeStopParams {
+                    thread_id: id.clone(),
+                })
+                .await?;
+            let _: ThreadRealtimeStopResponse =
+                timeout(DEFAULT_TIMEOUT, h.mcp.read_response(stop)).await??;
+            h.read_notification::<ThreadRealtimeClosedNotification>("thread/realtime/closed")
+                .await?;
+        }
+        if mode == ThreadHistoryMode::Paginated {
+            let req = h
+                .mcp
+                .send_request("thread/realtime/list", Some(json!({"threadId":id})))
+                .await?;
+            let history: codex_app_server_protocol::ThreadRealtimeListResponse =
+                timeout(DEFAULT_TIMEOUT, h.mcp.read_response(req)).await??;
+            assert!(history.data.is_empty());
+            let req = h
+                .mcp
+                .send_thread_items_list_request(ThreadItemsListParams {
+                    thread_id: id.clone(),
+                    turn_id: None,
+                    cursor: None,
+                    limit: None,
+                    sort_direction: None,
+                    defer_output: None,
+                })
+                .await?;
+            let items: ThreadItemsListResponse =
+                timeout(DEFAULT_TIMEOUT, h.mcp.read_response(req)).await??;
+            assert_eq!(items.data.len(), if running { 1 } else { 2 });
+        } else {
+            let req = h
+                .mcp
+                .send_thread_read_request(ThreadReadParams {
+                    thread_id: id.clone(),
+                    include_turns: true,
+                })
+                .await?;
+            let history: ThreadReadResponse =
+                timeout(DEFAULT_TIMEOUT, h.mcp.read_response(req)).await??;
+            assert_eq!(history.thread.turns.len(), 1);
+            assert_eq!(
+                history
+                    .thread
+                    .turns
+                    .iter()
+                    .flat_map(Turn::item_payloads)
+                    .count(),
+                if running { 1 } else { 2 }
+            );
+        }
+    }
+    if running {
+        release.send(())?;
+        h.read_notification::<TurnCompletedNotification>("turn/completed")
+            .await?;
+    }
+    h.complete_turn("explicit next message").await?;
+    let requests = h.main_loop_responses_requests().await?;
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        for marker in [
+            "voice-chunk-",
+            tail,
+            "voice-delegation",
+            "voice-start-only",
+            "voice-end-only",
+            "transcript_tail_flush",
+            "remaining handoff/transcript tail",
+        ] {
+            assert!(
+                !response_request_contains_text(&request, marker),
+                "{marker} entered a text turn"
+            );
+        }
+    }
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn webrtc_v3_disabled_turn_handoffs_keep_captions_without_starting_a_turn() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let mut harness = RealtimeE2eHarness::new(
+        RealtimeTestVersion::V1,
+        no_main_loop_responses(),
+        realtime_sideband(vec![open_realtime_sideband_connection(vec![vec![
+            json!({"type":"delegation.created","item":{
+                "id":"voice_no_tools","type":"delegation","target":"client",
+                "content":[{"type":"input_text","text":"do not start or steer a turn"}]
+            }}),
+            json!({"type":"turn.done","turn":{"role":"assistant","transcript":"still listening"}}),
+        ]])]),
+    )
+    .await?;
+    let started = harness
+        .start_webrtc_realtime_with_codex_response_routing(
+            "v=offer\r\n",
+            /*client_managed_handoffs*/ Some(true),
+            /*disable_turn_handoffs*/ Some(true),
+            /*codex_responses_as_items*/ None,
+            /*codex_response_handoff_mode*/ None,
+            /*delegation_ack_filler*/ None,
+            RealtimeConversationVersion::V3,
+        )
+        .await?;
+    let thread_id = started.started.thread_id;
+    // Drive the fake sideband. The trailing caption is an ordered barrier
+    // after the delegation (a timeout alone would also pass on a dead socket).
+    harness.append_text(thread_id.clone(), "hello").await?;
+    let notice = timeout(
+        DEFAULT_TIMEOUT,
+        harness
+            .mcp
+            .read_stream_until_matching_notification("caption without a turn", |n| {
+                matches!(
+                    n.method.as_str(),
+                    "turn/started" | "thread/realtime/transcript/done"
+                )
+            }),
+    )
+    .await??;
+    assert_eq!(notice.method, "thread/realtime/transcript/done");
+    assert_eq!(notice.params.unwrap()["text"], "still listening");
+    let stop = harness
+        .mcp
+        .send_thread_realtime_stop_request(ThreadRealtimeStopParams { thread_id })
+        .await?;
+    let _: ThreadRealtimeStopResponse =
+        timeout(DEFAULT_TIMEOUT, harness.mcp.read_response(stop)).await??;
+    harness
+        .read_notification::<ThreadRealtimeClosedNotification>("thread/realtime/closed")
+        .await?;
+    assert!(harness.main_loop_responses_requests().await?.is_empty());
     harness.shutdown().await;
     Ok(())
 }
@@ -2846,6 +3140,7 @@ async fn webrtc_v1_client_managed_handoffs_disable_automatic_output() -> Result<
         .start_webrtc_realtime_with_codex_response_routing(
             "v=offer\r\n",
             /*client_managed_handoffs*/ Some(true),
+            /*disable_turn_handoffs*/ None,
             /*codex_responses_as_items*/ None,
             /*codex_response_handoff_mode*/ None,
             /*delegation_ack_filler*/ None,
@@ -2937,6 +3232,7 @@ async fn webrtc_v1_ignores_codex_response_handoff_mode() -> Result<()> {
         .start_webrtc_realtime_with_codex_response_routing(
             "v=offer\r\n",
             /*client_managed_handoffs*/ None,
+            /*disable_turn_handoffs*/ None,
             /*codex_responses_as_items*/ None,
             /*codex_response_handoff_mode*/ Some(CodexResponseHandoffMode::BemTags),
             /*delegation_ack_filler*/ None,
@@ -4200,6 +4496,8 @@ async fn realtime_webrtc_start_surfaces_backend_error() -> Result<()> {
     let start_request_id = mcp
         .send_thread_realtime_start_request(ThreadRealtimeStartParams {
             client_managed_handoffs: None,
+            disable_turn_handoffs: None,
+            disable_transcript_history: None,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: None,
             codex_responses_as_items: None,
@@ -4727,6 +5025,8 @@ async fn realtime_requests_use_runtime_auth(transport: &str, mode: &str) -> Resu
                 .send_thread_realtime_start_request(ThreadRealtimeStartParams {
                     thread_id: thread.thread.id.clone(),
                     client_managed_handoffs: None,
+                    disable_turn_handoffs: None,
+                    disable_transcript_history: None,
                     delegation_ack_filler: None,
                     flush_transcript_tail_on_session_end: None,
                     codex_response_item_prefix: None,

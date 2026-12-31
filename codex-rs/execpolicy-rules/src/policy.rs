@@ -28,6 +28,8 @@ pub struct MatchOptions {
 
 #[derive(Clone, Debug)]
 pub struct Policy {
+    // A malformed local policy can still carry mandatory rules for diagnostics.
+    load_error: Option<Arc<str>>,
     insensitive_rules: MultiMap<String, RuleRef>,
     rules_by_program: MultiMap<String, RuleRef>,
     network_rules: Vec<NetworkRule>,
@@ -95,6 +97,7 @@ impl Policy {
             })
             .collect();
         Self {
+            load_error: None,
             insensitive_rules,
             rules_by_program,
             network_rules,
@@ -104,6 +107,15 @@ impl Policy {
 
     pub fn empty() -> Self {
         Self::new(MultiMap::new())
+    }
+
+    pub fn with_load_error(mut self, message: String) -> Self {
+        self.load_error = Some(message.into());
+        self
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     pub fn rules(&self) -> &MultiMap<String, RuleRef> {
@@ -120,6 +132,9 @@ impl Policy {
 
     pub fn get_allowed_prefixes(&self) -> Vec<Vec<String>> {
         let mut prefixes = Vec::new();
+        if self.load_error.is_some() {
+            return prefixes;
+        }
 
         for (_program, rules) in self.rules_by_program.iter_all() {
             for rule in rules {
@@ -286,11 +301,16 @@ impl Policy {
                 .map(|(name, paths)| (name.clone(), paths.clone())),
         );
 
-        Policy::from_parts(
+        let mut combined = Policy::from_parts(
             combined_rules,
             combined_network_rules,
             host_executables_by_name,
-        )
+        );
+        combined.load_error = self
+            .load_error
+            .clone()
+            .or_else(|| overlay.load_error.clone());
+        combined
     }
 
     pub fn compiled_network_domains(&self) -> (Vec<String>, Vec<String>) {
@@ -311,6 +331,9 @@ impl Policy {
             }
         }
 
+        if self.load_error.is_some() {
+            allowed.clear();
+        }
         (allowed, denied)
     }
 
@@ -411,6 +434,14 @@ impl Policy {
             })
             .unwrap_or_default();
 
+        if self.load_error.is_some() {
+            let mut matches = matched_rules;
+            matches.push(RuleMatch::HeuristicsRuleMatch {
+                command: cmd.to_vec(),
+                decision: Decision::Forbidden,
+            });
+            return matches;
+        }
         if matched_rules.is_empty()
             && let Some(heuristics_fallback) = heuristics_fallback
         {

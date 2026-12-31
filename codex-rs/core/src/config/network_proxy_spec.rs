@@ -390,6 +390,12 @@ impl NetworkProxySpec {
         approval_policy: AskForApproval,
         exec_policy: &Policy,
     ) -> std::io::Result<NetworkPolicyMetadata> {
+        if let Some(error) = exec_policy.load_error() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                error.to_owned(),
+            ));
+        }
         let direct_network = permission_profile.network_sandbox_policy().is_enabled();
         // An owner can supply its own proxy when the controller is absent. A disabled
         // controller vetoes that route, so file tools receive an offline policy.
@@ -467,6 +473,13 @@ impl NetworkProxySpec {
         exec_policy: &Policy,
     ) -> std::io::Result<Self> {
         let mut spec = self.clone();
+        if let Some(error) = exec_policy.load_error() {
+            // Keep the enforcing listener alive, including for already allowlisted
+            // traffic. A fallback to the configured policy would lose this denial.
+            spec.config.exec_policy_load_error = Some(error.to_owned());
+            return Ok(spec);
+        }
+        spec.config.exec_policy_load_error = None;
         let (allowed, denied) = exec_policy.compiled_network_domains();
         spec.config.apply_saved_domain_rules(allowed, &denied);
         if validate_policy_against_constraints(&spec.config, &spec.constraints).is_ok() {

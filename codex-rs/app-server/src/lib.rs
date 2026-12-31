@@ -19,6 +19,7 @@ use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::analytics_utils::analytics_events_client_from_config;
@@ -122,6 +123,9 @@ mod error_code;
 mod extensions;
 mod external_agent_migration;
 mod external_auth;
+mod external_input_binding;
+mod memory_write;
+
 mod filters;
 mod fs_watch;
 mod fuzzy_file_search;
@@ -143,6 +147,7 @@ mod outgoing_message;
 mod plugin_config_reload;
 mod request_processors;
 mod request_serialization;
+mod same_service_context;
 mod server_request_error;
 mod skills_watcher;
 mod startup_warnings;
@@ -371,7 +376,8 @@ fn exec_policy_warning_location(err: &ExecPolicyError) -> (Option<String>, Optio
 fn exec_policy_config_warning(err: &ExecPolicyError) -> ConfigWarningNotification {
     let (path, range) = exec_policy_warning_location(err);
     ConfigWarningNotification {
-        summary: "Error parsing rules; custom rules not applied.".to_string(),
+        summary: "Error parsing rules; operations that require these rules are blocked."
+            .to_string(),
         details: Some(err.to_string()),
         path,
         range,
@@ -482,6 +488,7 @@ pub enum PluginStartupTasks {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppServerRuntimeOptions {
+    pub external_input_binding_file: Option<PathBuf>,
     /// Optional host-owned frozen cloud skill catalog and resources, loaded once at startup.
     pub cloud_skills_snapshot: Option<std::path::PathBuf>,
     pub code_mode_host_transport: CodeModeHostTransport,
@@ -495,6 +502,7 @@ pub struct AppServerRuntimeOptions {
 impl Default for AppServerRuntimeOptions {
     fn default() -> Self {
         Self {
+            external_input_binding_file: None,
             cloud_skills_snapshot: None,
             code_mode_host_transport: CodeModeHostTransport::Local,
             plugin_startup_tasks: PluginStartupTasks::Start,
@@ -532,6 +540,26 @@ pub async fn run_main_with_transport_options(
     };
     #[cfg(target_os = "windows")]
     let _registered_core = codex_windows_sandbox::registered_core_requested();
+    let external_input_binding = if let Some(path) =
+        runtime_options.external_input_binding_file.as_ref()
+    {
+        let private_transport = matches!(transport, AppServerTransport::UnixSocket { .. });
+        #[cfg(windows)]
+        let private_transport = private_transport
+            || (matches!(&transport, AppServerTransport::WebSocket { bind_address } if bind_address.ip().is_loopback())
+                && matches!(
+                    &auth.config,
+                    Some(codex_websocket_auth::WebsocketAuthConfig::CapabilityToken { .. })
+                ));
+        if !private_transport {
+            return Err(std::io::Error::other(
+                "ExternalInput requires a private socket or authenticated Windows loopback transport",
+            ));
+        }
+        Some(external_input_binding::ExternalInputBinding::load(path)?)
+    } else {
+        None
+    };
     let managed_daemon = matches!(&transport, AppServerTransport::UnixSocket { .. })
         && runtime_options.managed_daemon;
     #[cfg(unix)]
@@ -1038,6 +1066,7 @@ pub async fn run_main_with_transport_options(
         let outbound_control_tx = outbound_control_tx;
         let (startup_warnings_tx, mut startup_warnings_rx) = mpsc::unbounded_channel();
         let mut processor = MessageProcessor::new(MessageProcessorArgs {
+            external_input_binding,
             cloud_skill_provider,
             outgoing: outgoing_message_sender,
             analytics_events_client,
@@ -1191,7 +1220,9 @@ pub async fn run_main_with_transport_options(
                                 writer,
                                 disconnect_sender,
                             } => {
-                                let session = Arc::new(ConnectionSessionState::with_auth(origin, auth));
+                                let mut session = ConnectionSessionState::with_auth(origin, auth);
+                                session.memory.set_writer(&writer);
+                                let session = Arc::new(session);
                                 let outbound = OutboundConnectionState::new(
                                     writer,
                                     Arc::clone(&session.routing),
@@ -1259,12 +1290,18 @@ pub async fn run_main_with_transport_options(
                                         }
                                     }
                                     JSONRPCMessage::Response(response) => {
+                                        if session.memory.receive(&response.id, Some(&response.result)) {
+                                            continue;
+                                        }
                                         processor.process_response(connection_id, response).await;
                                     }
                                     JSONRPCMessage::Notification(notification) => {
                                         processor.process_notification(notification).await;
                                     }
                                     JSONRPCMessage::Error(err) => {
+                                        if session.memory.receive(&err.id, None) {
+                                            continue;
+                                        }
                                         processor.process_error(connection_id, err).await;
                                     }
                                 }

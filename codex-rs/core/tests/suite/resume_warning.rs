@@ -30,6 +30,7 @@ fn resume_history(
     let turn_id = "resume-warning-seed-turn".to_string();
     let turn_ctx = TurnContextItem {
         turn_id: Some(turn_id.clone()),
+        owner_input_batch: None,
         root_turn_id: None,
         direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,

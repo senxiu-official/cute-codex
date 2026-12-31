@@ -303,6 +303,7 @@ impl GoalService {
         };
 
         if let Some(runtime) = runtime.as_ref() {
+            runtime.goal_presence().set(true);
             if first_activation && goal.status == codex_state::ThreadGoalStatus::Active {
                 runtime.set_daybreak_snapshot(
                     &goal.goal_id,
@@ -360,9 +361,12 @@ impl GoalService {
                 GoalServiceError::Internal(format!("failed to clear thread goal: {err}"))
             })?;
         let cleared = cleared_goal.is_some();
-        if let (Some(goal), Some(runtime)) = (cleared_goal.as_ref(), runtime.as_ref()) {
-            runtime.clear_daybreak_snapshot(&goal.goal_id);
-            runtime.clear_pending_turn_start_options().await;
+        if let Some(runtime) = runtime.as_ref() {
+            runtime.goal_presence().set(false);
+            if let Some(goal) = cleared_goal.as_ref() {
+                runtime.clear_daybreak_snapshot(&goal.goal_id);
+                runtime.clear_pending_turn_start_options().await;
+            }
         }
         drop(goal_state_permit);
         drop(runtime);

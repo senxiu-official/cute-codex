@@ -69,6 +69,7 @@ use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadResumeInitialTurnsPageParams;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
+use codex_app_server_protocol::ThreadSameServiceBoundaryReadResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadSource;
@@ -334,6 +335,250 @@ enable_request_compression = false
         json!({"cyber": "standard"})
     );
     app.shutdown_gracefully().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_resume_with_unavailable_exec_rules() -> Result<()> {
+    let responses = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let home = TempDir::new()?;
+    mock_responses_config(&responses.uri()).write(home.path())?;
+    let thread_id = create_fake_rollout(
+        home.path(),
+        "2025-01-05T12-00-00",
+        "2025-01-05T12:00:00Z",
+        "private cold resume fixture",
+        Some("mock_provider"),
+        /*git_info*/ None,
+    )?;
+    let rules = home.path().join("rules");
+    std::fs::create_dir_all(&rules)?;
+    std::fs::write(rules.join("malformed.rules"), "prefix_rule(")?;
+
+    let mut client = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let request = client
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            exclude_turns: true,
+            ..Default::default()
+        })
+        .await?;
+    let response: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, client.read_response(request)).await??;
+    assert_eq!(response.thread.id, thread_id);
+    Ok(())
+}
+
+#[test_case(ThreadHistoryMode::Legacy, "fresh"; "legacy_online")]
+#[test_case(ThreadHistoryMode::Paginated, "fresh"; "paginated_online")]
+#[test_case(ThreadHistoryMode::Legacy, "established"; "legacy_offline")]
+#[test_case(ThreadHistoryMode::Paginated, "established"; "paginated_offline")]
+#[tokio::test]
+async fn same_service_resume_preserves_thread_and_sends_only_visible_source_context(
+    history_mode: ThreadHistoryMode,
+    first_launch_phase: &str,
+) -> Result<()> {
+    let source = responses::start_mock_server().await;
+    let source_reasoning = responses::ev_reasoning_item(
+        "source-reasoning",
+        &["source-private-summary"],
+        &["source-private-reasoning"],
+    );
+    let opaque_fixture = source_reasoning["item"]["encrypted_content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let source_mock = responses::mount_sse_sequence(
+        &source,
+        vec![responses::sse(vec![
+            source_reasoning,
+            responses::ev_assistant_message("source-answer", "Previous visible assistant answer"),
+            responses::ev_completed("source-response"),
+        ])],
+    )
+    .await;
+    let home = TempDir::new()?;
+    mock_responses_config(&source.uri()).write(home.path())?;
+    let mut source_app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let initial = source_app
+        .start_thread(ThreadStartParams { history_mode: Some(history_mode), ..Default::default() })
+        .await?;
+    let thread_id = initial.thread.id;
+    let source_done = source_app
+        .start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread_id.clone(),
+            input: vec![UserInput::Text {
+                text: "Previous visible user question".into(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(source_done.turn.status, TurnStatus::Completed);
+    let read = source_app
+        .send_request(
+            "thread/sameServiceBoundary/read",
+            Some(json!({"threadId": thread_id, "maxBytes": 16384})),
+        )
+        .await?;
+    let boundary: ThreadSameServiceBoundaryReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, source_app.read_response(read)).await??;
+    assert_eq!(boundary.thread_id, thread_id);
+    assert_eq!(
+        boundary.through_turn_id.as_deref(),
+        Some(source_done.turn.id.as_str())
+    );
+    assert!(!boundary.truncated);
+    source_mock.single_request();
+    source_app.shutdown_gracefully().await?;
+
+    let target = responses::start_mock_server().await;
+    let target_mock = responses::mount_sse_sequence(
+        &target,
+        vec![
+            responses::sse(vec![
+                responses::ev_assistant_message("target-answer", "Target answered"),
+                responses::ev_completed("target-response"),
+            ]),
+            responses::sse_completed("target-restart-response"),
+        ],
+    )
+    .await;
+    let target_provider = if first_launch_phase == "fresh" {
+        "alternate"
+    } else {
+        initial.model_provider.as_str()
+    };
+    mock_responses_config(&target.uri())
+        .with_model_provider(target_provider)
+        .write(home.path())?;
+    let sidecar_root = home.path().join("cutex-same-service-context-v1");
+    std::fs::create_dir(&sidecar_root)?;
+    let boundary_id = uuid::Uuid::new_v4();
+    std::fs::write(
+        sidecar_root.join(format!("{thread_id}.json")),
+        serde_json::to_vec(&json!({
+            "version": 1, "boundaryId": boundary_id, "threadId": thread_id, "targetProvider": target_provider,
+            "targetModel": "gpt-5.4", "throughTurnId": boundary.through_turn_id,
+            "sourceRolloutItems": boundary.source_rollout_items, "maxBytes": 16384,
+        }))?,
+    )?;
+    let launch_boundary = format!("{thread_id}:{boundary_id}:{first_launch_phase}");
+    let mut target_app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_env_overrides(&[(
+            "CUTEX_NATIVE_SAME_SERVICE_BOUNDARY",
+            Some(launch_boundary.as_str()),
+        )])
+        .build_initialized()
+        .await?;
+    let resumed = target_app
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let resumed: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, target_app.read_response(resumed)).await??;
+    assert_eq!(resumed.thread.id, thread_id);
+    assert_eq!(resumed.model_provider, target_provider);
+    assert_eq!(
+        resumed.thread.turns.last().map(|turn| turn.id.as_str()),
+        Some(source_done.turn.id.as_str())
+    );
+    let fork = target_app
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: thread_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let refusal = timeout(
+        DEFAULT_READ_TIMEOUT,
+        target_app.read_stream_until_error_message(RequestId::Integer(fork)),
+    )
+    .await??;
+    assert!(refusal.error.message.contains("same-service account switch"));
+    let revert = target_app
+        .send_request(
+            "thread/revert",
+            Some(serde_json::to_value(codex_app_server_protocol::ThreadRevertParams {
+                thread_id: thread_id.clone(),
+                before_turn_id: source_done.turn.id.clone(),
+            })?),
+        )
+        .await?;
+    let refusal = timeout(
+        DEFAULT_READ_TIMEOUT,
+        target_app.read_stream_until_error_message(RequestId::Integer(revert)),
+    )
+    .await??;
+    assert!(refusal.error.message.contains("same-service account switch"));
+    let new_thread = target_app
+        .send_thread_start_request(ThreadStartParams {
+            ephemeral: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let new_thread: ThreadStartResponse =
+        timeout(DEFAULT_READ_TIMEOUT, target_app.read_response(new_thread)).await??;
+    assert_ne!(new_thread.thread.id, thread_id);
+    assert!(new_thread.thread.turns.is_empty());
+    assert!(target_mock.requests().is_empty());
+    let target_done = target_app
+        .start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread_id.clone(),
+            input: vec![UserInput::Text {
+                text: "Continue at the target".into(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(target_done.turn.status, TurnStatus::Completed);
+    let model_request = target_mock.single_request().body_json();
+    let input = model_request["input"]
+        .as_array()
+        .expect("target model input");
+    let text = serde_json::to_string(input)?;
+    assert!(text.contains("Previous visible user question"), "target input omitted the source question");
+    assert!(text.contains("Previous visible assistant answer"), "target input omitted the source answer");
+    assert!(text.contains("Continue at the target"));
+    assert!(!text.contains("source-private"));
+    assert!(!text.contains(&opaque_fixture));
+    assert!(!input.iter().any(|item| item["type"] == "reasoning"));
+    assert!(model_request["previous_response_id"].is_null());
+    target_app.shutdown_gracefully().await?;
+
+    let launch_boundary = format!("{thread_id}:{boundary_id}:established");
+    let mut restarted = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_env_overrides(&[("CUTEX_NATIVE_SAME_SERVICE_BOUNDARY", Some(launch_boundary.as_str()))])
+        .build_initialized().await?;
+    let request = restarted.send_thread_resume_request(ThreadResumeParams {
+        thread_id: thread_id.clone(), ..Default::default()
+    }).await?;
+    let resumed: ThreadResumeResponse = timeout(DEFAULT_READ_TIMEOUT, restarted.read_response(request)).await??;
+    assert_eq!(resumed.thread.id, thread_id);
+    assert_eq!(resumed.thread.turns.last().map(|turn| turn.id.as_str()), Some(target_done.turn.id.as_str()));
+    restarted.start_turn_and_wait_for_completion(TurnStartParams {
+        thread_id,
+        input: vec![UserInput::Text { text: "Continue after restarting the target".into(), text_elements: Vec::new() }],
+        ..Default::default()
+    }).await?;
+    let sent = target_mock.requests();
+    assert_eq!(sent.len(), 2);
+    let second = serde_json::to_string(&sent[1].body_json()["input"])?;
+    assert!(second.contains("Previous visible user question"));
+    assert!(second.contains("Target answered"));
+    assert!(second.contains("Continue after restarting the target"));
+    assert!(!second.contains(&opaque_fixture));
+    restarted.shutdown_gracefully().await?;
     Ok(())
 }
 

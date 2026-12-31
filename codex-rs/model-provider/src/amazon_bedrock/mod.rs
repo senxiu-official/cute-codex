@@ -309,6 +309,7 @@ impl ModelProvider for AmazonBedrockModelProvider {
             web_search: self.endpoint == BedrockEndpoint::Mantle,
             external_web_access: false,
             remote_compaction: RemoteCompactionSupport::V2,
+            instructions_field: false,
         }
     }
 
@@ -753,6 +754,7 @@ mod tests {
                 web_search: true,
                 external_web_access: false,
                 remote_compaction: RemoteCompactionSupport::V2,
+                instructions_field: false,
             }
         );
     }
@@ -772,6 +774,7 @@ mod tests {
                 web_search: false,
                 external_web_access: false,
                 remote_compaction: RemoteCompactionSupport::V2,
+                instructions_field: false,
             }
         );
     }

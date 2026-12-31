@@ -17,6 +17,14 @@ use uuid::Uuid;
 const INSTALLATION_ID_FILENAME: &str = "installation_id";
 
 pub async fn resolve_installation_id(codex_home: &AbsolutePathBuf) -> Result<String> {
+    // One source of truth for HTTP, WebSocket, runtime auth and analytics.
+    // Fail closed if a selected profile cannot open its own file.
+    if codex_login::profile_installation_enabled() {
+        return tokio::task::spawn_blocking(|| {
+            resolve_locked(codex_login::open_profile_installation_id()?)
+        })
+        .await?;
+    }
     let path = codex_home.join(INSTALLATION_ID_FILENAME);
     fs::create_dir_all(codex_home).await?;
     tokio::task::spawn_blocking(move || {
@@ -28,48 +36,50 @@ pub async fn resolve_installation_id(codex_home: &AbsolutePathBuf) -> Result<Str
             options.mode(0o644);
         }
 
-        let mut file = options.open(&path)?;
-        file.lock_shared()?;
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)?;
-        if Uuid::parse_str(contents.trim()).is_err() {
-            // Another process can initialize the ID while we switch locks. Read it again
-            // under the exclusive lock before deciding whether to create a new one.
-            file.unlock()?;
-            file.lock()?;
-            file.seek(SeekFrom::Start(0))?;
-            contents.clear();
-            file.read_to_string(&mut contents)?;
-        }
-
+        let file = options.open(&path)?;
         #[cfg(unix)]
         {
             let metadata = file.metadata()?;
-            let current_mode = metadata.permissions().mode() & 0o777;
-            if current_mode != 0o644 {
+            if metadata.permissions().mode() & 0o777 != 0o644 {
                 let mut permissions = metadata.permissions();
                 permissions.set_mode(0o644);
                 file.set_permissions(permissions)?;
             }
         }
-
-        let trimmed = contents.trim();
-        if !trimmed.is_empty()
-            && let Ok(existing) = Uuid::parse_str(trimmed)
-        {
-            return Ok(existing.to_string());
-        }
-
-        let installation_id = Uuid::new_v4().to_string();
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(installation_id.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-
-        Ok(installation_id)
+        resolve_locked(file)
     })
     .await?
+}
+
+fn resolve_locked(mut file: std::fs::File) -> Result<String> {
+    file.lock_shared()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    if Uuid::parse_str(contents.trim()).is_err() {
+        // Another process can initialize the ID while we switch locks. Read it again
+        // under the exclusive lock before deciding whether to create a new one.
+        file.unlock()?;
+        file.lock()?;
+        file.seek(SeekFrom::Start(0))?;
+        contents.clear();
+        file.read_to_string(&mut contents)?;
+    }
+
+    let trimmed = contents.trim();
+    if !trimmed.is_empty()
+        && let Ok(existing) = Uuid::parse_str(trimmed)
+    {
+        return Ok(existing.to_string());
+    }
+
+    let installation_id = Uuid::new_v4().to_string();
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(installation_id.as_bytes())?;
+    file.flush()?;
+    file.sync_all()?;
+
+    Ok(installation_id)
 }
 
 #[cfg(test)]
@@ -83,6 +93,34 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn concurrent_first_use_and_reopen_share_only_the_selected_file() {
+        let root = TempDir::new().unwrap();
+        let resolve = |profile: &str| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.path().join(profile))
+                .unwrap();
+            super::resolve_locked(file).unwrap()
+        };
+        std::thread::scope(|scope| {
+            let tasks = (0..8)
+                .map(|_| scope.spawn(|| resolve("A")))
+                .collect::<Vec<_>>();
+            let ids = tasks
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>();
+            assert!(ids.iter().all(|id| *id == ids[0]));
+            assert_eq!(Uuid::parse_str(&ids[0]).unwrap().get_version_num(), 4);
+            assert_eq!(resolve("A"), ids[0]);
+            assert_ne!(resolve("B"), ids[0]);
+        });
+    }
 
     #[tokio::test]
     async fn resolve_installation_id_generates_and_persists_uuid() {

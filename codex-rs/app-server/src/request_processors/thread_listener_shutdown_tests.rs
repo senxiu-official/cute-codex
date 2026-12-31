@@ -716,7 +716,7 @@ async fn revert_settles_interrupts_before_replacing_a_runtime() -> Result<()> {
                     envelope.notification,
                     ServerNotification::TurnStarted(_) | ServerNotification::TurnCompleted(_)
                 ),
-                OutgoingMessage::Request(_) => false,
+                OutgoingMessage::Request(_) | OutgoingMessage::MemoryWrite(_) => false,
             };
             if relevant && observed_tx.send(message).is_err() {
                 break;

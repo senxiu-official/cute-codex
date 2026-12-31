@@ -187,6 +187,7 @@ pub(super) async fn run_main_inner(
     let embedded_search_preflight = cli.web_search
         && cli_kv_overrides.is_empty()
         && !workload_identity_selected
+        && !codex_login::explicit_auth_file_selected()
         && loader_overrides_are_default(&launch_loader_overrides)
         && !strict_config
         && !cli.bypass_hook_trust;
@@ -290,6 +291,7 @@ pub(super) async fn run_main_inner(
                 !crate::app::terminal_resume::uses_default_home(&codex_home, &home)
             }))
         || workload_identity_selected
+        || codex_login::explicit_auth_file_selected()
         || cli.oss
         || cli.config_profile_v2.is_some()
         || cli.sandbox_mode.is_some()

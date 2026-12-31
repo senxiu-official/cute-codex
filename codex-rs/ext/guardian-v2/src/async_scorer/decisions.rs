@@ -335,17 +335,39 @@ fn request_body<'a>(
     let ContentItem::InputText { text: rubric } = instructions else {
         return Err(DecisionsError::UnexpectedRequestSetup);
     };
+    let evidence: Vec<_> = evidence
+        .into_iter()
+        .filter(|item| {
+            !matches!(
+                item,
+                ResponseItem::Reasoning { .. }
+                    | ResponseItem::Compaction { .. }
+                    | ResponseItem::ContextCompaction { .. }
+            )
+        })
+        .collect();
+    // Budget reconstructed payloads before opening files or cloning evidence.
+    let mut expected_image_bytes = 0usize;
+    for item in &evidence {
+        let ResponseItem::Message { content, .. } = item else {
+            return Err(DecisionsError::UnsupportedInputItem);
+        };
+        for part in content {
+            if let ContentItem::InputImage { image, .. } = part {
+                expected_image_bytes = expected_image_bytes
+                    .saturating_add(codex_guardian_context::image_reference_bytes(image));
+                if expected_image_bytes > MAX_IMAGE_BYTES {
+                    return Err(DecisionsError::InputTooLarge);
+                }
+            }
+        }
+    }
+    let mut evidence: Vec<ResponseItem> = evidence.into_iter().cloned().collect();
+    codex_protocol::saved_image::hydrate_response_items(&mut evidence)
+        .map_err(|_| DecisionsError::UnsupportedImage)?;
     let mut image_bytes = 0usize;
     let mut messages = Vec::new();
-    for item in evidence {
-        if matches!(
-            item,
-            ResponseItem::Reasoning { .. }
-                | ResponseItem::Compaction { .. }
-                | ResponseItem::ContextCompaction { .. }
-        ) {
-            continue;
-        }
+    for item in &evidence {
         let ResponseItem::Message {
             role,
             content,

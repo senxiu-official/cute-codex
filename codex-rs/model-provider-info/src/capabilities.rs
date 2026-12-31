@@ -19,6 +19,14 @@ pub struct ModelProviderCapabilities {
     pub external_web_access: Option<bool>,
     /// Remote context-compaction protocol; omission preserves provider defaults.
     pub remote_compaction: Option<RemoteCompactionSupport>,
+    /// Cutex fork: send base instructions in the top-level Responses `instructions` field
+    /// (the pre-0.162 request shape) instead of a prefixed `developer` input message, for
+    /// Responses-compatible providers that reject developer-role instructions. Default false.
+    pub instructions_field: Option<bool>,
+    /// Maximum serialized Responses request size, in bytes before HTTP compression.
+    pub request_body_max_bytes: Option<u64>,
+    /// Maximum combined base64 size of inline images in a Responses request, in bytes.
+    pub inline_image_max_bytes: Option<u64>,
 }
 
 /// Remote context-compaction protocols supported by a model provider.

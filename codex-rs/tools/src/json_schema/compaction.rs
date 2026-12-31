@@ -99,7 +99,7 @@ fn rewrite_definition_refs_to_empty_schemas(value: &mut JsonValue) {
                 return;
             }
 
-            for_each_schema_child_mut(map, DefinitionTraversal::Skip, &mut |value| {
+            compact_children_without_changing_negation(map, &mut |value| {
                 rewrite_definition_refs_to_empty_schemas(value);
             });
         }
@@ -120,11 +120,28 @@ fn collapse_deep_schema_objects(value: &mut JsonValue, depth: usize) {
                 return;
             }
 
-            for_each_schema_child_mut(map, DefinitionTraversal::Skip, &mut |value| {
+            compact_children_without_changing_negation(map, &mut |value| {
                 collapse_deep_schema_objects(value, depth + 1);
             });
         }
         _ => {}
+    }
+}
+
+fn compact_children_without_changing_negation(
+    map: &mut serde_json::Map<String, JsonValue>,
+    compact: &mut impl FnMut(&mut JsonValue),
+) {
+    let negated = map.remove("not");
+    for_each_schema_child_mut(map, DefinitionTraversal::Skip, compact);
+    if let Some(negated) = negated {
+        let mut compacted = negated.clone();
+        compact(&mut compacted);
+        // A lossy rewrite such as substituting {} has reversed polarity
+        // here. Omit the partial constraint rather than reject valid calls.
+        if compacted == negated {
+            map.insert("not".to_string(), negated);
+        }
     }
 }
 

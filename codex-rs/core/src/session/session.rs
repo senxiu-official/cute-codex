@@ -28,6 +28,7 @@ use crate::shell_snapshot::ShellSnapshot;
 use crate::shell_snapshot::SnapshotCredentialBrokerState;
 use crate::state::ActiveTurn;
 use crate::thread_manager::RequiredResumeSessionId;
+use crate::thread_manager::SameServiceResumeProjection;
 use crate::turn_metadata::ExecutionMetadata;
 use codex_analytics::ThreadProductUpdate;
 use codex_attachment_store::AttachmentStore;
@@ -76,6 +77,15 @@ pub(crate) struct AgentOutcomeReporting {
 ///
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
 pub(crate) struct Session {
+    pub(crate) presentation: Mutex<()>,
+    pub(crate) external_input: Mutex<Option<crate::external_input::Runtime>>,
+    pub(crate) context_shadow_boundaries:
+        std::sync::Mutex<crate::context_shadow::SamplingBoundaries>,
+    pub(crate) maintenance_input: Mutex<()>,
+    pub(crate) maintenance_execution: Arc<super::maintenance_execution::ExecutionFence>,
+    pub(crate) owner_batch_uncertain: Mutex<bool>,
+    /// cutex fork: agent pause at the next tool boundary.
+    pub(crate) tool_gate: crate::tool_gate::ToolGate,
     pub(crate) thread_id: ThreadId,
     pub(crate) is_resumed: bool,
     pub(crate) context_ids: ThreadContextIds,
@@ -913,7 +923,7 @@ impl Session {
                 .model(),
             session_configuration.provider
         );
-        let base_instructions_provenance = if config.base_instructions.is_some() {
+        let mut base_instructions_provenance = if config.base_instructions.is_some() {
             Some(
                 config
                     .base_instructions_provenance
@@ -937,6 +947,32 @@ impl Session {
         let forked_from_id = session_configuration
             .forked_from_thread_id
             .or_else(|| initial_history.forked_from_id());
+        if matches!(initial_history, InitialHistory::Forked(_))
+            && config.base_instructions.is_none()
+        {
+            let inherited = if let (Some(source), Some(saved)) =
+                (forked_from_id, initial_history.get_base_instructions())
+            {
+                neutral_prompt_migration::load(config.codex_home.as_path(), source, &saved).await
+            } else {
+                None
+            };
+            if let Some(instructions) = inherited.or_else(|| {
+                neutral_prompt_migration::replacement(
+                    &config,
+                    auth_manager.auth_cached().as_ref(),
+                    &model_info,
+                    &session_configuration.base_instructions,
+                    base_instructions_provenance.as_ref(),
+                )
+                .inspect(|_| {
+                    info!(model = %model_info.slug, "replaced legacy base instructions at fork creation");
+                })
+            }) {
+                session_configuration.base_instructions = instructions.text;
+                base_instructions_provenance = instructions.provenance;
+            }
+        }
         session_configuration.forked_from_thread_id = forked_from_id;
         let forked_from_ordinal_exclusive = match &fork_persistence {
             ForkPersistence::Referenced { history_base, .. } => {
@@ -1076,6 +1112,12 @@ impl Session {
         let required_resume_session_id = thread_extension_init
             .remove::<RequiredResumeSessionId>()
             .map(|required| required.0);
+        let same_service_projection = thread_extension_init.remove::<SameServiceResumeProjection>();
+        let unprojected_resume =
+            same_service_projection.is_none() && matches!(&initial_history, InitialHistory::Resumed(_));
+        if unprojected_resume {
+            crate::require_unpartitioned_history(&config.codex_home, thread_id).await?;
+        }
         // Recover a legacy V1 child's owner even if the current config disables agents.
         let resumed_session_id = if required_resume_session_id.is_none()
             && let Some(meta) = resumed_meta
@@ -1110,6 +1152,14 @@ impl Session {
                 }
             });
         let owns_session = session_id == SessionId::from(thread_id);
+        if unprojected_resume {
+            if !owns_session {
+                crate::require_unpartitioned_history(&config.codex_home, session_id.into()).await?;
+            }
+            crate::thread_manager::require_unpartitioned_history_lineage(
+                &config.codex_home, thread_store.as_ref(), thread_id,
+            ).await?;
+        }
         // Hold the session (or independent fork source) across startup awaits.
         let model_id_mapping = match inherited_model_id_mapping {
             Some(mapping) if owns_session || mapping.session_id() == session_id => mapping,
@@ -1178,7 +1228,7 @@ impl Session {
         thread_extension_init.insert(Arc::clone(&models_manager));
         // Publish the already resolved model before extensions make startup decisions.
         // Turn construction refreshes this attachment when the selected model changes.
-        thread_extension_init.insert(Arc::unwrap_or_clone(model_info.model));
+        thread_extension_init.insert(model_info.model.as_ref().clone());
         let tool_policy = thread_extension_init
             .get::<codex_extension_api::ToolPolicy>()
             .unwrap_or_else(|| {
@@ -1473,6 +1523,14 @@ impl Session {
                     resumed.history = history;
                     resumed.history_revision = None;
                 }
+                if let Some(projection) = same_service_projection {
+                    anyhow::ensure!(live_thread.is_some(), "same-service resume requires the persisted thread writer");
+                    let history = thread_store.load_same_service_history(codex_thread_store::LoadThreadHistoryParams {
+                        thread_id: resumed.conversation_id, include_archived: false,
+                    }).await?;
+                    resumed.history = Arc::new((projection.0)(&history)?);
+                    resumed.history_revision = None;
+                }
                 let version = initial_multi_agent_version
                     .unwrap_or_else(|| config.multi_agent_version_from_features());
                 crate::agent::sanitize_referenced_agent_fork(
@@ -1480,6 +1538,40 @@ impl Session {
                     &mut resumed.history,
                     version,
                 )?;
+            }
+            if matches!(initial_history, InitialHistory::Resumed(_))
+                && config.base_instructions.is_none()
+                && live_thread.is_some()
+                && thread_store.as_any().is::<LocalThreadStore>()
+                && let Some(saved) = initial_history.get_base_instructions()
+            {
+                let home = config.codex_home.as_path();
+                let mut effective = neutral_prompt_migration::load(home, thread_id, &saved).await;
+                if effective.is_none()
+                    && let Some(replacement) = neutral_prompt_migration::replacement(
+                        &config,
+                        auth.as_ref(),
+                        &model_info,
+                        &saved.text,
+                        saved.provenance.as_ref(),
+                    )
+                {
+                    match neutral_prompt_migration::persist(home, thread_id, &saved, replacement)
+                        .await
+                    {
+                        Ok(instructions) => {
+                            effective = Some(instructions);
+                            info!(%thread_id, model = %model_info.slug, "replaced legacy base instructions on resume");
+                        }
+                        Err(error) => {
+                            warn!(%thread_id, %error, "failed to save neutral base instructions");
+                        }
+                    }
+                }
+                if let Some(effective) = effective {
+                    session_configuration.base_instructions = effective.text;
+                    base_instructions_provenance = effective.provenance;
+                }
             }
             let codex_history::InitialContextIds {
                 context_ids,
@@ -1962,6 +2054,7 @@ impl Session {
                     | RolloutItem::InterAgentCommunicationMetadata { .. }
                     | RolloutItem::TurnContext(_)
                     | RolloutItem::WorldState(_)
+                    | RolloutItem::ExternalInput(_)
                     | RolloutItem::RealtimeItem(_)
                     | RolloutItem::TokenUsageRecord(_)
                     | RolloutItem::RetainedContext(_)
@@ -2083,6 +2176,7 @@ impl Session {
             )
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
+            .with_tool_schema_compat(config.tool_schema_compat)
             .with_restored_history(matches!(
                 &initial_history,
                 InitialHistory::Resumed(_) | InitialHistory::Forked(_)
@@ -2218,6 +2312,15 @@ impl Session {
                 agent_status,
                 state: Mutex::new(state),
                 initial_context_publication: Semaphore::new(/*permits*/ 1),
+                external_input: Mutex::new(None),
+                context_shadow_boundaries: std::sync::Mutex::new(crate::context_shadow::SamplingBoundaries::new(
+                    matches!(&initial_history, InitialHistory::Forked(_)),
+                )),
+                maintenance_input: Mutex::new(()),
+                maintenance_execution: Arc::new(Default::default()),
+                owner_batch_uncertain: Mutex::new(false),
+                tool_gate: crate::tool_gate::ToolGate::register(thread_id, parent_thread_id),
+                presentation: Mutex::new(()),
                 thread_settings_persistence: Arc::new(Semaphore::new(/*permits*/ 1)),
                 code_mode_message_tasks: CodeModeMessageTasks::default(),
                 managed_network_proxy_refresh_lock: Semaphore::new(/*permits*/ 1),

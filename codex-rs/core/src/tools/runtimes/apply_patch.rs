@@ -195,6 +195,29 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
         let sandbox = Self::file_system_sandbox_context_for_attempt(req, attempt);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let memory = if !remote
+            && let Some(writer) = ctx
+                .step_context
+                .turn
+                .extension_data
+                .get::<crate::MemoryWriter>()
+        {
+            writer
+                .begin(
+                    &req.action,
+                    ctx.session.thread_id(),
+                    &ctx.step_context.turn.sub_id,
+                    &ctx.call_id,
+                    &ctx.cancellation_token,
+                )
+                .await
+                .map_err(|_| ToolError::Codex(CodexErr::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "memory_rewind_busy: no edits applied. Retry the patch after project memory recovery completes.",
+                ))))?
+        } else {
+            Vec::new()
+        };
         let result = codex_apply_patch::apply_patch_with_options(
             &req.action.patch,
             ApplyPatchOptions {
@@ -222,6 +245,9 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             Ok(delta) => delta,
             Err(failure) => failure.into_parts().1,
         };
+        if !memory.is_empty() {
+            crate::memory_write::finish(memory, &delta, failed).await;
+        }
         // Count committed paths, including changes made before a later patch failure.
         for change in delta.changes() {
             let move_path = match &change.change {

@@ -39,6 +39,8 @@ use codex_app_server_protocol::ThreadMetadataListParams;
 use codex_app_server_protocol::ThreadRevertParams;
 use codex_app_server_protocol::ThreadRevertResponse;
 use codex_app_server_protocol::ThreadRevertedNotification;
+use codex_app_server_protocol::ThreadSameServiceBoundaryReadParams;
+use codex_app_server_protocol::ThreadSameServiceBoundaryReadResponse;
 use codex_app_server_protocol::ThreadSampleParams;
 use codex_app_server_protocol::ThreadSampleResponse;
 use codex_app_server_protocol::ThreadSearchPartialNotification;
@@ -138,6 +140,7 @@ struct ResumeConfigState {
     workspace_roots: Option<Vec<AbsolutePathBuf>>,
     persisted_metadata: Option<ThreadMetadata>,
     persisted_settings: Option<PersistedResumeSettings>,
+    same_service_boundary: Option<crate::same_service_context::Boundary>,
 }
 
 #[derive(Default)]
@@ -1056,6 +1059,76 @@ impl ThreadRequestProcessor {
         Ok(Some(response.into()))
     }
 
+    pub(crate) async fn thread_same_service_boundary_read(
+        &self,
+        params: ThreadSameServiceBoundaryReadParams,
+        app_server_client_name: Option<&str>,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        use crate::same_service_context::{MAX_CONTEXT_BYTES, project, source_turns};
+
+        let max_bytes = params.max_bytes as usize;
+        if !(1..=MAX_CONTEXT_BYTES).contains(&max_bytes) {
+            return Err(invalid_params("invalid same-service context budget"));
+        }
+        let stored = self
+            .read_stored_thread_for_resume(&params.thread_id, None, false)
+            .await?;
+        thread_resume_account::check(
+            &self.config.features,
+            app_server_client_name,
+            &self.auth_manager,
+            &stored,
+        )?;
+        let running = self.thread_manager.get_thread(stored.thread_id).await.ok();
+        if let Some(thread) = running.as_ref() {
+            if thread.has_active_turn().await {
+                return Err(invalid_request("same-service source thread is active"));
+            }
+            thread
+                .flush_rollout()
+                .await
+                .map_err(|_| internal_error("could not flush the same-service source history"))?;
+        }
+        let full = self
+            .read_stored_thread_for_resume(&params.thread_id, None, false)
+            .await?;
+        thread_resume_account::check(
+            &self.config.features,
+            app_server_client_name,
+            &self.auth_manager,
+            &full,
+        )?;
+        if let Some(thread) = running
+            && thread.has_active_turn().await
+        {
+            return Err(invalid_request("same-service source thread became active"));
+        }
+        let history = self
+            .thread_store
+            .load_same_service_history(StoreLoadThreadHistoryParams {
+                thread_id: full.thread_id,
+                include_archived: false,
+            })
+            .await
+            .map_err(thread_store_resume_read_error)?;
+        let (turns, through_turn_id) = source_turns(history.iter().flatten(), full.history_mode).map_err(|err| {
+            invalid_request(format!(
+                "cannot verify same-service source boundary: {err:#}"
+            ))
+        })?;
+        let visible =
+            project(&turns, through_turn_id.as_deref(), max_bytes).map_err(invalid_request)?;
+        Ok(Some(
+            ThreadSameServiceBoundaryReadResponse {
+                thread_id: full.thread_id.to_string(),
+                source_rollout_items: history.len() as u64,
+                through_turn_id,
+                truncated: visible.truncated,
+            }
+            .into(),
+        ))
+    }
+
     pub(crate) async fn thread_turns_list(
         &self,
         params: ThreadTurnsListParams,
@@ -1302,6 +1375,7 @@ impl ThreadRequestProcessor {
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
             codex_home: self.config.codex_home.to_path_buf(),
+            thread_unload_enabled: self.config.thread_unload_enabled,
             skills_watcher: Arc::clone(&self.skills_watcher),
             turn_cost_worker: self.turn_cost_worker.clone(),
         }
@@ -2346,6 +2420,9 @@ impl ThreadRequestProcessor {
         } = params;
         let (thread_id, thread) = self.load_thread(&thread_id).await?;
         ensure_direct_input_allowed(thread.as_ref()).await?;
+        codex_core::require_unpartitioned_history(&self.config.codex_home, thread_id)
+            .await
+            .map_err(|error| invalid_request(error.to_string()))?;
         let config_snapshot = thread.config_snapshot().await;
         if config_snapshot.ephemeral {
             return Err(invalid_request(
@@ -3489,8 +3566,10 @@ impl ThreadRequestProcessor {
         if include_turns {
             thread.turns = match thread.history_mode {
                 ApiThreadHistoryMode::Paginated => {
-                    self.thread_store
-                        .persist_thread(thread_id, PersistContext::Standard)
+                    // The live thread owns pending metadata. A store-only writer
+                    // flush can leave a newly created thread absent from the index.
+                    loaded_thread
+                        .persist()
                         .await
                         .map_err(|err| thread_read_history_load_error(thread_id, err))?;
                     self.paginated_thread_full_turns(thread_id)
@@ -4311,6 +4390,26 @@ impl ThreadRequestProcessor {
         {
             return Err(thread_closing_for_resume(resumed.conversation_id));
         }
+        let same_service_boundary = if let InitialHistory::Resumed(resumed) = &thread_history {
+            let boundary = crate::same_service_context::load_boundary(
+                self.config.codex_home.as_path(),
+                resumed.conversation_id,
+            )
+            .await
+            .map_err(|error| {
+                invalid_request(format!(
+                    "could not confirm same-service context boundary: {error:#}"
+                ))
+            })?;
+            if boundary.is_some() && permit.is_shared() {
+                drop(_goal_resume_guard);
+                retry.upgrade(permit).await?;
+                return Ok(ControlFlow::Continue(()));
+            }
+            boundary
+        } else {
+            None
+        };
         let paginated_thread_id = resume_source_thread.as_ref().and_then(|thread| {
             matches!(thread.history_mode, ThreadHistoryMode::Paginated).then_some(thread.thread_id)
         });
@@ -4469,6 +4568,39 @@ impl ThreadRequestProcessor {
             })?;
             typesafe_overrides.approval_policy = Some(approval_policy);
         }
+        if let Some(boundary) = same_service_boundary.as_ref() {
+            if self.config.model_provider_id != boundary.target_provider {
+                return Err(invalid_request(
+                    "same-service resume provider differs from the configured daemon provider",
+                ));
+            }
+            let target_fields = [
+                (
+                    "model_provider",
+                    typesafe_overrides.model_provider.as_deref(),
+                    boundary.target_provider.as_str(),
+                ),
+                (
+                    "model",
+                    typesafe_overrides.model.as_deref(),
+                    boundary.target_model.as_str(),
+                ),
+            ];
+            for (field, explicit, expected) in target_fields {
+                if explicit.is_some_and(|value| value != expected)
+                    || request_overrides
+                        .as_ref()
+                        .and_then(|values| values.get(field))
+                        .is_some_and(|value| value.as_str() != Some(expected))
+                {
+                    return Err(invalid_params(
+                        "same-service resume configuration differs from the confirmed target",
+                    ));
+                }
+            }
+            typesafe_overrides.model_provider = Some(boundary.target_provider.clone());
+            typesafe_overrides.model = Some(boundary.target_model.clone());
+        }
         let has_explicit_model_resume_override =
             has_model_resume_override(request_overrides.as_ref(), &typesafe_overrides);
         let persisted_model_settings = latest_persisted_model_settings(&thread_history);
@@ -4477,9 +4609,11 @@ impl ThreadRequestProcessor {
                 .as_ref()
                 .is_some_and(|overrides| overrides.contains_key(key))
         };
-        let restore_service_tier =
-            typesafe_overrides.service_tier.is_none() && !has_override("service_tier");
-        let restore_summary = !has_override("model_reasoning_summary");
+        let restore_service_tier = same_service_boundary.is_none()
+            && typesafe_overrides.service_tier.is_none()
+            && !has_override("service_tier");
+        let restore_summary =
+            same_service_boundary.is_none() && !has_override("model_reasoning_summary");
         let restore_personality =
             typesafe_overrides.personality.is_none() && !has_override("personality");
         let persisted_settings = match &thread_history {
@@ -4506,6 +4640,7 @@ impl ThreadRequestProcessor {
             workspace_roots: typesafe_overrides.workspace_roots.clone(),
             persisted_metadata,
             persisted_settings,
+            same_service_boundary,
         };
         let mut config = match retry.prepared_config.take() {
             Some(prepared) if prepared.state == config_state => prepared.config,
@@ -4516,10 +4651,16 @@ impl ThreadRequestProcessor {
                 let config = self
                     .config_manager
                     .load_for_resume(
-                        resume_source_thread
+                        config_state
+                            .same_service_boundary
                             .as_ref()
-                            .map(|thread| thread.model_provider.as_str())
-                            .filter(|provider| !provider.is_empty())
+                            .map(|boundary| boundary.target_provider.as_str())
+                            .or_else(|| {
+                                resume_source_thread
+                                    .as_ref()
+                                    .map(|thread| thread.model_provider.as_str())
+                                    .filter(|provider| !provider.is_empty())
+                            })
                             .or_else(|| {
                                 config_state
                                     .persisted_metadata
@@ -4573,11 +4714,34 @@ impl ThreadRequestProcessor {
             }
         }
         let response_history = thread_history.clone();
+        let mut thread_extension_init = ExtensionDataInit::default();
+        if let Some(boundary) = config_state.same_service_boundary {
+            if config.model_provider_id != boundary.target_provider
+                || config.model_provider != self.config.model_provider
+                || config.chatgpt_base_url != self.config.chatgpt_base_url
+                || config.model.as_deref() != Some(boundary.target_model.as_str())
+            {
+                return Err(invalid_request(
+                    "same-service resume could not verify the configured target route and model",
+                ));
+            }
+            let history_mode = resume_source_thread.as_ref().map(|thread| thread.history_mode)
+                .ok_or_else(|| invalid_request("same-service resume requires a persisted source thread"))?;
+            let home = config.codex_home.to_path_buf();
+            thread_extension_init.insert(codex_core::SameServiceResumeProjection(Arc::new(
+                move |history| {
+                    crate::same_service_context::verified_model_replay(
+                        &home, boundary.clone(), history, history_mode,
+                    )
+                },
+            )));
+        }
 
         match self
             .thread_manager
             .start_thread(StartThreadOptions {
                 initial_history: thread_history,
+                thread_extension_init,
                 parent_trace: match target {
                     ThreadResumeTarget::Client(request_id) => {
                         self.request_trace_context(request_id).await
@@ -4981,12 +5145,16 @@ impl ThreadRequestProcessor {
                 let is_running =
                     matches!(existing_thread.agent_status().await, AgentStatus::Running);
 
-                // Parent-owned V2 children must not be rebuilt from public resume overrides.
-                // A recovery turn can already own the core slot before either status changes.
-                if can_accept_direct_input(
-                    existing_thread.multi_agent_version(),
-                    &config_snapshot.session_source,
-                ) && !has_subscribers
+                // Persistent hosts rejoin the resident thread even when reconnect requests
+                // repeat launch overrides. Rebuilding an idle root would discard its child
+                // tree just like subscriber-based unloading. Parent-owned V2 children also
+                // must not be rebuilt from public resume overrides.
+                if self.config.thread_unload_enabled
+                    && can_accept_direct_input(
+                        existing_thread.multi_agent_version(),
+                        &config_snapshot.session_source,
+                    )
+                    && !has_subscribers
                     && matches!(loaded_status, ThreadStatus::Idle)
                     && !is_running
                     && !existing_thread.has_active_turn().await
@@ -5011,8 +5179,8 @@ impl ThreadRequestProcessor {
                     }
                 }
 
-                // Preserve rejoin semantics when another client can still observe
-                // the loaded thread or shutdown did not complete.
+                // Preserve rejoin semantics for persistent hosts, when another client can
+                // still observe the loaded thread, or when shutdown did not complete.
                 tracing::warn!(
                     "thread/resume overrides ignored for loaded thread {}: {}",
                     existing_thread_id,
@@ -5604,6 +5772,9 @@ impl ThreadRequestProcessor {
                 /*include_history*/ false,
             )
             .await?;
+        codex_core::require_unpartitioned_history(&self.config.codex_home, source_thread.thread_id)
+            .await
+            .map_err(|error| invalid_request(error.to_string()))?;
         let loaded_parent = self
             .thread_manager
             .get_thread(source_thread.thread_id)

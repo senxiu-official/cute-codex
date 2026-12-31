@@ -991,6 +991,9 @@ impl NetworkProxyState {
         let local_literal = crate::policy::is_local_literal(host_str);
         let (configured, allow_local_binding, explicit_local_allow) = {
             let guard = self.state.read().await;
+            if guard.config.exec_policy_load_error.is_some() {
+                return Ok(HostBlockDecision::Blocked(HostBlockReason::Denied));
+            }
             let explicitly_allows_host =
                 |rules: &[String]| is_explicit_local_allowlisted(rules, &host);
             // An attached executor can tighten local binding. An explicit local grant
@@ -1127,6 +1130,9 @@ impl NetworkProxyState {
         }
 
         let guard = self.state.read().await;
+        if guard.config.exec_policy_load_error.is_some() {
+            return Ok(false);
+        }
         if guard
             .config
             .dangerously_allow_all_unix_sockets

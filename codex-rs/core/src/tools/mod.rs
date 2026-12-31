@@ -17,6 +17,7 @@ pub(crate) mod network_approval;
 pub(crate) mod orchestrator;
 pub(crate) mod parallel;
 pub(crate) mod registry;
+mod repeated_failures;
 pub(crate) mod router;
 pub(crate) mod runtimes;
 pub(crate) mod sandboxing;
@@ -57,6 +58,14 @@ fn is_goal_tool(tool_name: &ToolName) -> bool {
             tool_name.name.as_str(),
             GET_GOAL_TOOL_NAME | CREATE_GOAL_TOOL_NAME | UPDATE_GOAL_TOOL_NAME
         )
+}
+
+/// Returns the turn-stop explanation once a model keeps repeating a refused failing call.
+pub(crate) fn take_repeated_tool_failure_stop(turn_context: &TurnContext) -> Option<String> {
+    turn_context
+        .extension_data
+        .get::<repeated_failures::RepeatedToolFailures>()?
+        .take_stop_request()
 }
 
 /// Legacy boundaries such as hook payloads, telemetry tags, and Responses tool

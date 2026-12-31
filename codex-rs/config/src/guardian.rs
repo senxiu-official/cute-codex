@@ -79,7 +79,11 @@ impl GuardianPolicyLoader {
         if self.scoring_disabled && catalog.is_none() {
             policy.disable_scoring();
         }
-        requirements.constrain_guardian_policy(&mut policy, model.map(|model| model.slug.as_str()));
+        if let Some(model) = model {
+            requirements.constrain_guardian_policy_for_model_info(&mut policy, model);
+        } else {
+            requirements.constrain_guardian_policy(&mut policy, None);
+        }
         policy
     }
 }
@@ -89,6 +93,16 @@ impl ConfigRequirements {
         [ApprovalsReviewer::User, ApprovalsReviewer::AutoReview]
             .iter()
             .any(|reviewer| self.approvals_reviewer.can_set(reviewer).is_err())
+    }
+
+    /// Local aliases retain all administrator restrictions on their upstream model.
+    pub fn constrain_guardian_policy_for_model_info(
+        &self,
+        policy: &mut GuardianModelPolicy,
+        model: &ModelInfo,
+    ) {
+        self.constrain_guardian_policy(policy, Some(model.slug.as_str()));
+        self.constrain_guardian_policy(policy, Some(model.request_model()));
     }
 
     /// Applies the supplied administrator requirements to an already resolved model policy.

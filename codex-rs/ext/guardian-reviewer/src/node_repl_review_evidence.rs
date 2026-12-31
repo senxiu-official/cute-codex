@@ -41,6 +41,22 @@ fn retained_bytes(response: &NodeReplResponse) -> usize {
                     ..
                 } => image_url.len(),
                 Image {
+                    image: image @ ImageReference::Saved { .. },
+                    ..
+                } => {
+                    let wire = codex_guardian_context::image_reference_bytes(image);
+                    match image {
+                        ImageReference::Saved { saved_image } => wire.max(
+                            saved_image
+                                .saved_path
+                                .len()
+                                .saturating_add(saved_image.mime_type.len())
+                                .saturating_add(saved_image.sha256.len()),
+                        ),
+                        _ => wire,
+                    }
+                }
+                Image {
                     image: ImageReference::File { file_id },
                     ..
                 } => file_id.len(),

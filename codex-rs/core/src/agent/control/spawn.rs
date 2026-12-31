@@ -18,6 +18,7 @@ use crate::codex_thread::CodexThread;
 use crate::codex_thread::ThreadConfigSnapshot;
 use crate::config::PermissionProfileSnapshot;
 use crate::thread_manager::StartThreadOptions;
+use crate::thread_manager::require_unpartitioned_history_lineage;
 use codex_features::Feature;
 use codex_history::RolloutItem;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
@@ -269,6 +270,8 @@ impl LocalAgentControl {
         {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
+        crate::require_unpartitioned_history(&config.codex_home, self.session_id().into()).await?;
+        require_unpartitioned_history_lineage(&config.codex_home, state.thread_store.as_ref(), thread_id).await?;
         let evicted_environments = self.runtime.registry.evicted_environments(thread_id);
         if parent.is_none() {
             // The caller may be a sibling with a different environment grant.
@@ -1209,7 +1212,9 @@ impl LocalAgentControl {
         session_source: SessionSource,
         required_session_id: SessionId,
     ) -> CodexResult<(Arc<CodexThread>, MultiAgentVersion)> {
+        crate::require_unpartitioned_history(&config.codex_home, required_session_id.into()).await?;
         let state = self.runtime.upgrade()?;
+        require_unpartitioned_history_lineage(&config.codex_home, state.thread_store.as_ref(), thread_id).await?;
         let stored_thread = state
             .read_stored_thread(ReadThreadParams {
                 thread_id,

@@ -43,6 +43,7 @@ fn delegated_previews_unwrap_only_recognized_inputs() {
             name: name.to_string(),
             namespace: namespace.map(str::to_string),
             output: FunctionCallOutputBody::Text(text.to_string()),
+            external_input_view: None,
         };
         assert_eq!(delegated_output_preview(&output).as_deref(), expected);
     }

@@ -80,6 +80,8 @@ pub(super) fn exclusion(
 ) -> Option<&'static str> {
     if cli.no_daemon {
         Some("--no-daemon")
+    } else if codex_login::explicit_auth_file_selected() {
+        Some("explicit authentication file")
     } else if cli.oss && (env_set("CODEX_OSS_BASE_URL") || env_set("CODEX_OSS_PORT")) {
         Some(OSS_ENDPOINT_EXCLUSION)
     } else if workload_identity_selected {

@@ -320,6 +320,16 @@ pub struct ThreadRealtimeStartParams {
     /// them automatically. Defaults to false.
     #[ts(optional = nullable)]
     pub client_managed_handoffs: Option<bool>,
+    /// Ignore inbound realtime delegations instead of starting or steering a Codex turn.
+    /// Independent of clientManagedHandoffs, which controls the return path. Defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub disable_turn_handoffs: Option<bool>,
+    /// Deliver captions live without recording transcripts or mode changes in thread history.
+    /// Also disables inbound turn handoffs. Defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub disable_transcript_history: Option<bool>,
     /// Controls whether a realtime V3 delegation produces an acknowledgement filler.
     /// Omitted values preserve the Realtime API's default behavior.
     #[ts(optional = nullable)]

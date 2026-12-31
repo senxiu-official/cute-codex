@@ -441,6 +441,37 @@ async fn persisted_originator(thread: &CodexThread) -> String {
         .expect("originator should be persisted")
 }
 
+#[tokio::test]
+async fn parent_interrupt_closes_external_input_without_owner_stop_provenance() {
+    let harness = AgentControlHarness::new().await;
+    let (child_id, child) = harness.start_thread().await;
+    child.ensure_rollout_materialized().await;
+    child.flush_rollout().await.unwrap();
+    child
+        .session
+        .bind_external_input(
+            "owner",
+            crate::context::CanonicalBytePolicy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    // Exercise the production parent/control cancellation, not the host Stop API.
+    harness
+        .control
+        .interrupt_agent(child_id, Op::Interrupt)
+        .await
+        .unwrap();
+    child
+        .update_thread_settings(codex_protocol::protocol::ThreadSettingsOverrides::default())
+        .await
+        .unwrap();
+    let state = child.session.external_input.lock().await;
+    let runtime = state.as_ref().unwrap();
+    assert!(runtime.paused);
+    assert!(!runtime.stopped);
+}
+
 fn has_subagent_notification<'a>(
     history_items: impl IntoIterator<Item = &'a ResponseItem>,
 ) -> bool {
@@ -1380,6 +1411,9 @@ async fn spawn_v2_reload_test_child(
 
 async fn check_v2_agent_reload(route: V2ReloadRoute) {
     let (home, mut config) = test_config().await;
+    let source_model = core_test_support::responses::start_mock_server().await;
+    config.model_provider.base_url = Some(source_model.uri());
+    config.model_providers.insert(config.model_provider_id.clone(), config.model_provider.clone());
     let _ = config.features.enable(Feature::MultiAgentV2);
     let _ = config.features.enable(Feature::Sqlite);
     config.model = Some("gpt-5.6-sol".to_string());
@@ -1506,6 +1540,27 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
         .get("ollama")
         .cloned()
         .expect("ollama provider should be configured");
+
+    let boundary = crate::same_service_boundary_path(&harness.config.codex_home, control.session_id().into());
+    std::fs::create_dir_all(boundary.parent().unwrap()).unwrap();
+    std::fs::write(&boundary, b"{}").unwrap();
+    let model = core_test_support::responses::start_mock_server().await;
+    let mut changed_route = harness.config.clone();
+    changed_route.model_provider.base_url = Some(model.uri());
+    changed_route.model_providers.insert(
+        changed_route.model_provider_id.clone(), changed_route.model_provider.clone(),
+    );
+    assert_eq!(changed_route.model_provider_id, harness.config.model_provider_id);
+    let refused = control.send(SendRequest {
+        caller: parent_thread_id,
+        target: AgentTarget::Id(spawned_agent.thread_id),
+        resume_config: changed_route,
+        input: AgentInput::UserInput(text_input("A suspended worker must not reopen its source context")),
+        start_options: Default::default(),
+    }).await.err().expect("a switched owner's cold child cannot load its old context");
+    assert!(refused.to_string().contains("same-service account switch"));
+    assert!(model.received_requests().await.unwrap().is_empty());
+    std::fs::remove_file(boundary).unwrap();
 
     let mut parent_turn = parent_thread.session.new_default_turn().await;
     let residency_pin = match route {
@@ -5289,20 +5344,27 @@ async fn resume_thread_subagent_restores_stored_metadata() {
         original_snapshot.history_mode,
         codex_protocol::protocol::ThreadHistoryMode::Legacy
     );
+    let boundary = crate::same_service_boundary_path(
+        &harness.config.codex_home, parent_thread.session.session_id().into(),
+    );
+    std::fs::create_dir_all(boundary.parent().unwrap()).unwrap();
+    std::fs::write(&boundary, b"{}").unwrap();
+    let resumed_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id,
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    });
+    let refused = harness.control.resume_agent_from_rollout(
+        harness.config.clone(), child_thread_id, resumed_source.clone(),
+    ).await.expect_err("a switched owner's legacy child cannot load its old context");
+    assert!(refused.to_string().contains("same-service account switch"));
+    std::fs::remove_file(boundary).unwrap();
     let before_resume = thread_store.calls().await;
     let resumed_thread_id = harness
         .control
-        .resume_agent_from_rollout(
-            harness.config.clone(),
-            child_thread_id,
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id,
-                depth: 1,
-                agent_path: None,
-                agent_nickname: None,
-                agent_role: None,
-            }),
-        )
+        .resume_agent_from_rollout(harness.config.clone(), child_thread_id, resumed_source)
         .await
         .expect("resume should succeed");
     // Remote stores reject unbounded reads on their metadata API.

@@ -141,3 +141,7 @@ fn with_opposite_line_endings(migration: &Migration) -> Migration {
 #[cfg(test)]
 #[path = "migrations_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "migrations_fork_tests.rs"]
+mod fork_tests;

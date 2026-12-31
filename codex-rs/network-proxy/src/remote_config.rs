@@ -196,6 +196,9 @@ pub struct RemoteNetworkProxyConfig {
 
 impl RemoteNetworkProxyConfig {
     pub fn from_effective_config(config: &NetworkProxyConfig) -> Result<Self> {
+        if let Some(error) = &config.exec_policy_load_error {
+            anyhow::bail!("{error}");
+        }
         ensure!(
             config.mitm_ca.is_none()
                 && (!config.enabled

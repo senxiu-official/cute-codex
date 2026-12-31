@@ -304,6 +304,7 @@ struct RealtimeHandoffState {
     last_output: Arc<Mutex<Option<RealtimeHandoffOutput>>>,
     stream: Arc<Mutex<RealtimeHandoffStreamState>>,
     client_managed_handoffs: bool,
+    disable_turn_handoffs: bool,
     codex_responses_as_items: bool,
     codex_response_item_prefix: Option<String>,
     codex_response_handoff_mode: CodexResponseHandoffMode,
@@ -621,6 +622,7 @@ impl RealtimeHandoffState {
 
 #[allow(dead_code)]
 struct ConversationState {
+    disable_transcript_history: bool,
     session_id: Option<String>,
     sub_id: String,
     audio_tx: Sender<RealtimeAudioFrame>,
@@ -665,6 +667,8 @@ struct RealtimeStart {
     extra_headers: Option<HeaderMap>,
     websocket_auth: Option<codex_api::SharedAuthProvider>,
     client_managed_handoffs: bool,
+    disable_turn_handoffs: bool,
+    disable_transcript_history: bool,
     flush_transcript_tail_on_session_end: bool,
     codex_responses_as_items: bool,
     codex_response_item_prefix: Option<String>,
@@ -863,7 +867,8 @@ impl RealtimeConversationManager {
             self.state.lock().await.closing = false;
         }
 
-        if start.session_config.event_parser == RealtimeEventParser::FramelessBidi
+        if !start.disable_transcript_history
+            && start.session_config.event_parser == RealtimeEventParser::FramelessBidi
             && let Some(history) = &sess.realtime_history
             && history.lock().await.frames_enabled()
             && let Some(session_id) = start.session_config.session_id.as_ref()
@@ -920,6 +925,8 @@ impl RealtimeConversationManager {
             extra_headers,
             websocket_auth,
             client_managed_handoffs,
+            disable_turn_handoffs,
+            disable_transcript_history,
             flush_transcript_tail_on_session_end,
             codex_responses_as_items,
             codex_response_item_prefix,
@@ -959,6 +966,7 @@ impl RealtimeConversationManager {
             last_output: Arc::new(Mutex::new(None)),
             stream: Arc::new(Mutex::new(RealtimeHandoffStreamState::default())),
             client_managed_handoffs,
+            disable_turn_handoffs,
             codex_responses_as_items,
             codex_response_item_prefix,
             codex_response_handoff_mode,
@@ -1100,6 +1108,7 @@ impl RealtimeConversationManager {
 
         let input_abort = task.abort_handle();
         let conversation = ConversationState {
+            disable_transcript_history,
             session_id,
             sub_id: sub_id.to_owned(),
             audio_tx,
@@ -1133,8 +1142,11 @@ impl RealtimeConversationManager {
                 // Publication commits success; later cancellation must preserve
                 // residency until the caller projects the Started event.
                 state.conversation = Some(conversation);
-                state.mode_instructions = Some(mode_instructions);
-                state.context_active = true;
+                // A concurrent text turn must not observe realtime_start or realtime_end.
+                if !disable_transcript_history {
+                    state.mode_instructions = Some(mode_instructions);
+                    state.context_active = true;
+                }
                 None
             }
         };
@@ -1202,8 +1214,9 @@ impl RealtimeConversationManager {
         let Some(state) = guard.conversation.take() else {
             return;
         };
+        let ephemeral = state.disable_transcript_history;
         stop_conversation_state(state, RealtimeFanoutTaskStop::Detach).await;
-        if guard.ending || !reconnectable_session {
+        if !ephemeral && (guard.ending || !reconnectable_session) {
             let end = if guard.ending {
                 RealtimeConversationEnd::Requested
             } else {
@@ -1216,6 +1229,7 @@ impl RealtimeConversationManager {
             }
         } else {
             let reason = match end {
+                _ if guard.ending => "requested",
                 RealtimeConversationEnd::Error => "error",
                 _ => "transport_closed",
             };
@@ -1726,6 +1740,8 @@ struct PreparedRealtimeConversationStart {
     extra_headers: Option<HeaderMap>,
     websocket_auth: Option<codex_api::SharedAuthProvider>,
     client_managed_handoffs: bool,
+    disable_turn_handoffs: bool,
+    disable_transcript_history: bool,
     flush_transcript_tail_on_session_end: bool,
     codex_responses_as_items: bool,
     codex_response_item_prefix: Option<String>,
@@ -1919,10 +1935,13 @@ async fn prepare_realtime_start(
         realtime_sideband_base_url,
         extra_headers: Some(extra_headers),
         websocket_auth,
-        client_managed_handoffs: params.client_managed_handoffs,
+        client_managed_handoffs: params.client_managed_handoffs
+            || params.disable_transcript_history,
+        disable_turn_handoffs: params.disable_turn_handoffs || params.disable_transcript_history,
+        disable_transcript_history: params.disable_transcript_history,
         // TODO: Remove this setting once the legacy V1/V2 protocols are gone.
-        flush_transcript_tail_on_session_end: version == RealtimeWsVersion::V3
-            || params.flush_transcript_tail_on_session_end,
+        flush_transcript_tail_on_session_end: !params.disable_transcript_history
+            && (version == RealtimeWsVersion::V3 || params.flush_transcript_tail_on_session_end),
         codex_responses_as_items: params.codex_responses_as_items,
         codex_response_item_prefix: params.codex_response_item_prefix,
         codex_response_handoff_mode: params.codex_response_handoff_mode,
@@ -1982,7 +2001,13 @@ pub(crate) async fn build_realtime_session_config(
     let config = sess.get_config().await;
     let prompt = prepare_realtime_backend_prompt(
         params.prompt.clone(),
-        config.experimental_realtime_ws_backend_prompt.clone(),
+        // A client-supplied conversation-only prompt must not inherit a local
+        // override that instructs the voice model to delegate every request.
+        if params.disable_transcript_history && params.prompt.is_some() {
+            None
+        } else {
+            config.experimental_realtime_ws_backend_prompt.clone()
+        },
     );
     let startup_context = if params.include_startup_context {
         match config.experimental_realtime_ws_startup_context.clone() {
@@ -2094,6 +2119,16 @@ fn realtime_backend_item(text: String, prefix: Option<&str>) -> String {
     truncate_realtime_text_to_token_budget(&text, REALTIME_ASSISTANT_OUTPUT_TOKEN_BUDGET)
 }
 
+// send_event_raw also feeds the history reducer on paginated threads. Keep
+// an ephemeral call out of both the reducer and the legacy rollout entirely.
+async fn publish_realtime_event(session: &Session, ephemeral: bool, event: Event) {
+    if ephemeral {
+        session.deliver_event_raw(event).await;
+    } else {
+        session.send_event_raw(event).await;
+    }
+}
+
 async fn handle_start_inner(
     sess: &Arc<Session>,
     sub_id: &str,
@@ -2109,6 +2144,8 @@ async fn handle_start_inner(
         extra_headers,
         websocket_auth,
         client_managed_handoffs,
+        disable_turn_handoffs,
+        disable_transcript_history,
         flush_transcript_tail_on_session_end,
         codex_responses_as_items,
         codex_response_item_prefix,
@@ -2123,10 +2160,11 @@ async fn handle_start_inner(
         session_config,
         transport,
     } = prepared_start;
-    let frames_enabled = sess
-        .initialize_realtime_history()
-        .or_cancel(&attachment_control.token)
-        .await??;
+    let frames_enabled = !disable_transcript_history
+        && sess
+            .initialize_realtime_history()
+            .or_cancel(&attachment_control.token)
+            .await??;
     info!("starting realtime conversation");
     // Capture the media ID from the transport we actually attach, never the
     // logical ID supplied by the caller or a later connection on this thread.
@@ -2162,6 +2200,8 @@ async fn handle_start_inner(
         extra_headers,
         websocket_auth,
         client_managed_handoffs,
+        disable_turn_handoffs,
+        disable_transcript_history,
         flush_transcript_tail_on_session_end,
         codex_responses_as_items,
         codex_response_item_prefix,
@@ -2181,13 +2221,17 @@ async fn handle_start_inner(
 
     info!("realtime conversation started");
 
-    sess.send_event_raw(Event {
-        id: sub_id.to_string(),
-        msg: EventMsg::RealtimeConversationStarted(RealtimeConversationStartedEvent {
-            realtime_session_id: requested_realtime_session_id.clone(),
-            version,
-        }),
-    })
+    publish_realtime_event(
+        sess,
+        disable_transcript_history,
+        Event {
+            id: sub_id.to_string(),
+            msg: EventMsg::RealtimeConversationStarted(RealtimeConversationStartedEvent {
+                realtime_session_id: requested_realtime_session_id.clone(),
+                version,
+            }),
+        },
+    )
     .await;
 
     let RealtimeStartOutput {
@@ -2200,10 +2244,14 @@ async fn handle_start_inner(
         sdp,
     } = start_output;
     if let Some(sdp) = sdp {
-        sess.send_event_raw(Event {
-            id: sub_id.to_string(),
-            msg: EventMsg::RealtimeConversationSdp(RealtimeConversationSdpEvent { sdp }),
-        })
+        publish_realtime_event(
+            sess,
+            disable_transcript_history,
+            Event {
+                id: sub_id.to_string(),
+                msg: EventMsg::RealtimeConversationSdp(RealtimeConversationSdpEvent { sdp }),
+            },
+        )
         .await;
     }
 
@@ -2236,6 +2284,11 @@ async fn handle_start_inner(
         let mut handoff_error = None;
         // Drain already-parsed events so a queued handoff is routed before the final tail.
         while let Ok((event, completed)) = events_rx.recv().await {
+            // Guard the only admission point as well as the websocket parser.
+            // An alternate event source must not start or steer a Codex turn.
+            if disable_turn_handoffs && matches!(event, RealtimeEvent::HandoffRequested(_)) {
+                continue;
+            }
             match &event {
                 RealtimeEvent::AudioOut(_) => {}
                 _ => {
@@ -2258,12 +2311,16 @@ async fn handle_start_inner(
                     .await
                     .err();
             }
-            sess_clone
-                .send_event_raw(ev(EventMsg::RealtimeConversationRealtime(
+            publish_realtime_event(
+                &sess_clone,
+                disable_transcript_history,
+                ev(EventMsg::RealtimeConversationRealtime(
                     RealtimeConversationRealtimeEvent { payload: event },
-                )))
-                .await;
-            if !completed.is_empty() {
+                )),
+            )
+            .await;
+            // Still drain completed speech in the parser to bound memory.
+            if !disable_transcript_history && !completed.is_empty() {
                 let (entries, metadata, chunk_call_id) = if frames_enabled {
                     if let Err(err) = sess_clone.wait_for_realtime_handoffs().await {
                         warn!("could not settle realtime handoffs before chunk: {err}");
@@ -2330,7 +2387,8 @@ async fn handle_start_inner(
             warn!("could not settle realtime handoffs before closure: {err}");
             route_handoffs.closure_failed.store(true, Ordering::Release);
             handoff_error = Some("could not confirm realtime handoff before closure");
-        } else if handoff_error.is_none()
+        } else if !disable_transcript_history
+            && handoff_error.is_none()
             && (sess_clone.conversation.state.lock().await.ending || !reconnectable_session)
         {
             let text = transcript_tail_rx.recv().await.ok();
@@ -3089,7 +3147,7 @@ async fn run_realtime_input_task(
     loop {
         let result = tokio::select! {
             _ = stop_token.cancelled() => Err(RealtimeInputTaskExit::Terminal),
-            realtime_event = events.next_event() => {
+            realtime_event = events.next_event_with_turn_handoffs_disabled(handoff_state.disable_turn_handoffs) => {
                 match realtime_event {
                     Ok(Some(event)) => {
                         let completed = events.take_completed_transcript(&event, RealtimeDelegation::FIELD_BYTES).await;

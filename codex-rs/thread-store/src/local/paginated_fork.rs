@@ -1,6 +1,7 @@
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HistoryPosition;
 use codex_rollout::RolloutItem;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::LocalThreadStore;
@@ -46,7 +47,7 @@ pub(super) async fn prepare(
             operation: "prepare_fork",
         });
     }
-    let (history_base, model_context, preview_before_compaction) = lineage
+    let (history_base, model_context, preview_before_compaction, source_rollout_path) = lineage
         .read_with_fallback(store, |lineage| {
             read_fork_history(store, thread_id, boundary, lineage)
         })
@@ -57,6 +58,7 @@ pub(super) async fn prepare(
         Arc::new(model_context),
         source_reservation,
     );
+    fork.source_rollout_path = Some(source_rollout_path);
     fork.preview_before_compaction = preview_before_compaction;
     Ok(fork)
 }
@@ -66,7 +68,12 @@ async fn read_fork_history(
     thread_id: ThreadId,
     boundary: &ForkBoundary,
     lineage: RolloutLineage,
-) -> ThreadStoreResult<(Option<HistoryPosition>, Vec<RolloutItem>, Option<String>)> {
+) -> ThreadStoreResult<(
+    Option<HistoryPosition>,
+    Vec<RolloutItem>,
+    Option<String>,
+    PathBuf,
+)> {
     let source_segment = lineage
         .segments()
         .last()
@@ -97,6 +104,7 @@ async fn read_fork_history(
     )
     .await?;
 
+    let source_rollout_path = source_segment.rollout_path.clone();
     let history_base = history_base_at_boundary(store, thread_id, boundary, &lineage).await?;
     drop(source_writer_guard);
     let model_context = model_context::load_for_fork(lineage.clone(), history_base).await?;
@@ -111,7 +119,7 @@ async fn read_fork_history(
     } else {
         None
     };
-    Ok((history_base, model_context, preview))
+    Ok((history_base, model_context, preview, source_rollout_path))
 }
 
 pub(super) async fn history_base_at_boundary(

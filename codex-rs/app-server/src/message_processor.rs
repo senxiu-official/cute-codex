@@ -157,6 +157,7 @@ fn reject_removed_permission_profile(request: &JSONRPCRequest) -> Result<(), JSO
 }
 
 pub(crate) struct MessageProcessor {
+    external_input_processor: crate::request_processors::ExternalInputRequestProcessor,
     pub(crate) turn_admission: TurnAdmission,
     user_verification: Arc<crate::user_verification::Service>,
     outgoing: Arc<OutgoingMessageSender>,
@@ -192,6 +193,7 @@ pub(crate) struct MessageProcessor {
 
 #[derive(Debug)]
 pub(crate) struct ConnectionSessionState {
+    pub(crate) memory: crate::memory_write::MemoryConnection,
     disconnect: CancellationToken,
     pub(crate) rpc_gate: Arc<ConnectionRpcGate>,
     pub(crate) origin: crate::transport::ConnectionOrigin,
@@ -221,6 +223,7 @@ impl ConnectionSessionState {
         let mut rpc_gate = ConnectionRpcGate::new();
         rpc_gate.auth = auth;
         Self {
+            memory: Default::default(),
             origin,
             disconnect: CancellationToken::new(),
             rpc_gate: Arc::new(rpc_gate),
@@ -295,6 +298,7 @@ pub(crate) struct ConnectionActivation {
 }
 
 pub(crate) struct MessageProcessorArgs {
+    pub(crate) external_input_binding: Option<crate::external_input_binding::ExternalInputBinding>,
     pub(crate) cloud_skill_provider: Option<Arc<dyn codex_skills_extension::SkillProvider>>,
     pub(crate) outgoing: Arc<OutgoingMessageSender>,
     pub(crate) analytics_events_client: AnalyticsEventsClient,
@@ -326,6 +330,7 @@ impl MessageProcessor {
     /// `Sender` so handlers can enqueue messages to be written to stdout.
     pub(crate) fn new(args: MessageProcessorArgs) -> Self {
         let MessageProcessorArgs {
+            external_input_binding,
             cloud_skill_provider,
             outgoing,
             analytics_events_client,
@@ -463,11 +468,26 @@ impl MessageProcessor {
                 }
                 AppServerRpcTransport::Websocket | AppServerRpcTransport::InProcess => manager,
             };
+            let manager = match external_input_binding.as_ref() {
+                Some(binding) => manager.with_external_input_generation(
+                    binding.owner_id.clone(),
+                    binding.thread_id.clone(),
+                    binding.canonical_byte_limit,
+                    binding.runtime_generation,
+                ).with_external_image_root(binding.image_root.clone()),
+                None => manager,
+            };
             match code_mode_session_provider {
                 Some(provider) => manager.with_code_mode_session_provider(provider),
                 None => manager,
             }
         });
+        let external_input_processor =
+            crate::request_processors::ExternalInputRequestProcessor::new(
+                external_input_binding.clone(),
+                Arc::clone(&thread_manager),
+                Arc::clone(&outgoing),
+            );
         let runtime_auth = thread_manager.runtime_auth_manager();
         let model_catalog = Arc::new(crate::model_catalog::ModelCatalog::new(
             config_manager.clone(),
@@ -655,6 +675,12 @@ impl MessageProcessor {
             Arc::clone(&config),
             rpc_transport,
             Arc::clone(&user_verification),
+        )
+        .with_external_input_version(
+            external_input_binding
+                .as_ref()
+                .map(|binding| binding.version),
+            external_input_binding.as_ref().is_some_and(|binding| binding.image_root.is_some()),
         );
         let external_agent_config_processor =
             ExternalAgentConfigRequestProcessor::new(ExternalAgentConfigRequestProcessorArgs {
@@ -710,6 +736,7 @@ impl MessageProcessor {
             search_processor,
             thread_goal_processor,
             thread_queue_processor,
+            external_input_processor,
             thread_processor,
             turn_processor,
             windows_sandbox_processor,
@@ -727,10 +754,11 @@ impl MessageProcessor {
     pub(crate) async fn process_request(
         self: &Arc<Self>,
         connection_id: ConnectionId,
-        request: JSONRPCRequest,
+        mut request: JSONRPCRequest,
         transport: &AppServerTransport,
         session: Arc<ConnectionSessionState>,
     ) -> Option<ConnectionActivation> {
+        let memory = crate::memory_write::take_capability(&mut request);
         let request_method = request.method.as_str();
         tracing::trace!(
             ?connection_id,
@@ -759,6 +787,7 @@ impl MessageProcessor {
                 deserialize_client_request(request),
                 session,
                 request_context,
+                memory,
             )
             .await
         })
@@ -797,7 +826,7 @@ impl MessageProcessor {
         let initialized = self
             .run_request_with_context(request_context.clone(), async {
                 let Some(activation) = self
-                    .handle_client_request(request_id, Ok(request), session, request_context)
+                    .handle_client_request(request_id, Ok(request), session, request_context, None)
                     .await
                 else {
                     return false;
@@ -964,6 +993,14 @@ impl MessageProcessor {
         session_state.disconnect.cancel();
         self.outgoing.stop_connection_replays(connection_id).await;
         session_state.rpc_gate.close().await;
+        // Stop connection-owned commands before draining other admitted RPCs.
+        // Repeat cleanup after the drain to catch a command still being started.
+        self.command_exec_processor
+            .connection_closed(connection_id)
+            .await;
+        self.process_exec_processor
+            .connection_closed(connection_id)
+            .await;
         self.account_processor
             .gateway_connection_closed(connection_id);
         self.request_serialization_queues.discard_closed().await;
@@ -1025,11 +1062,12 @@ impl MessageProcessor {
         request: Result<ClientRequest, JSONRPCErrorError>,
         session: Arc<ConnectionSessionState>,
         context: RequestContext,
+        memory: Option<crate::memory_write::Capability>,
     ) -> Option<ConnectionActivation> {
         let result = match request {
             Ok(ClientRequest::Initialize { request_id, params }) => self
                 .initialize_processor
-                .initialize(id.connection_id, request_id, params, &session)
+                .initialize(id.connection_id, request_id, params, &session, memory)
                 .await
                 .map(|()| session.activate(id.connection_id)),
             Ok(request) => self
@@ -1549,6 +1587,84 @@ impl MessageProcessor {
                     .thread_goal_clear(request_id.clone(), params)
                     .await
             }
+            ClientRequest::ThreadPresentationAppend { params, .. } => self
+                .external_input_processor
+                .presentation_append(params)
+                .await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadPresentationStatus { params, .. } => self
+                .external_input_processor
+                .presentation_status(params)
+                .await
+                .map(|response| {
+                    Some(
+                        codex_app_server_protocol::ClientResponsePayload::ThreadPresentationStatus(
+                            response,
+                        ),
+                    )
+                }),
+            ClientRequest::ThreadExternalInputSubmit { params, .. } => self
+                .external_input_processor
+                .submit(params)
+                .await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadExternalInputMaintenanceGate { params, .. } => self.external_input_processor.maintenance_gate(params).await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadExternalInputMaintenanceInterrupt { params, .. } => self.external_input_processor.maintenance_interrupt(params).await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadExternalInputSubmitBatch { params, .. } => self.external_input_processor.submit_batch(params).await
+                .map(|response| Some(codex_app_server_protocol::ClientResponsePayload::ThreadExternalInputSubmitBatch(response))),
+            ClientRequest::ThreadExternalInputBatchCapacity { params, .. } => self.external_input_processor.batch_capacity(params).await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadExternalInputStatus { params, .. } => self
+                .external_input_processor
+                .status(params)
+                .await
+                .map(|response| {
+                    Some(
+                        codex_app_server_protocol::ClientResponsePayload::ThreadExternalInputStatus(
+                            response,
+                        ),
+                    )
+                }),
+            ClientRequest::ThreadExternalInputRetry { params, .. } => self
+                .external_input_processor
+                .retry(params)
+                .await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadToolGateSet { params, .. } => self
+                .external_input_processor
+                .set_tool_gate(params)
+                .await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadExternalInputResume { params, .. } => self
+                .external_input_processor
+                .resume(params)
+                .await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadExternalInputTurnNotice { params, .. } => self
+                .external_input_processor
+                .turn_notice(params)
+                .await
+                .map(|response| Some(response.into())),
+            ClientRequest::ThreadExternalInputInterrupt { params, .. } => {
+                match self
+                    .external_input_processor
+                    .check_interrupt_binding(&params)
+                    .await
+                {
+                    Ok(()) => {
+                        self.turn_processor
+                            .turn_interrupt_keeping_external_input(
+                                &request_id,
+                                &params.thread_id,
+                                params.turn_id,
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             ClientRequest::ThreadQueueAdd { params, .. } => self
                 .thread_queue_processor
                 .add(params)
@@ -1750,6 +1866,11 @@ impl MessageProcessor {
             ClientRequest::ThreadRead { params, .. } => {
                 self.thread_processor.thread_read(&request_id, params).await
             }
+            ClientRequest::ThreadSameServiceBoundaryRead { params, .. } => {
+                self.thread_processor
+                    .thread_same_service_boundary_read(params, app_server_client_name.as_deref())
+                    .await
+            }
             ClientRequest::ThreadReadStateUpdate { params, .. } => {
                 self.thread_processor.thread_read_state_update(params).await
             }
@@ -1880,10 +2001,22 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnStart { params, .. } => {
+                if params.owner_inputs.is_some() {
+                    self.external_input_processor
+                        .validate_owner_input_batch(&params.thread_id)
+                        .await?;
+                }
+                self.external_input_processor
+                    .validate_owner_carries(
+                        &params.thread_id,
+                        params.owner_carries.as_deref().unwrap_or_default(),
+                    )
+                    .await?;
                 self.turn_processor
                     .turn_start(
                         request_id.clone(),
                         params,
+                        session.memory.for_turn(session.disconnect.clone()),
                         app_server_client_name.clone(),
                         client_version.clone(),
                     )
@@ -1914,6 +2047,12 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnSteer { params, .. } => {
+                self.external_input_processor
+                    .validate_owner_carries(
+                        &params.thread_id,
+                        params.owner_carries.as_deref().unwrap_or_default(),
+                    )
+                    .await?;
                 self.turn_processor.turn_steer(&request_id, params).await
             }
             ClientRequest::TurnSettingsUpdate { params, .. } => {
@@ -2138,7 +2277,7 @@ impl MessageProcessor {
                 .map(|response| Some(response.into())),
             ClientRequest::OneOffCommandExec { params, .. } => {
                 self.command_exec_processor
-                    .one_off_command_exec(&request_id, params)
+                    .one_off_command_exec(&request_id, params, session.disconnect.clone())
                     .await
             }
             ClientRequest::CommandExecWrite { params, .. } => {
@@ -2158,7 +2297,7 @@ impl MessageProcessor {
             }
             ClientRequest::ProcessSpawn { params, .. } => self
                 .process_exec_processor
-                .process_spawn(request_id.clone(), params)
+                .process_spawn(request_id.clone(), params, session.disconnect.clone())
                 .await
                 .map(|()| None),
             ClientRequest::ProcessWriteStdin { params, .. } => {

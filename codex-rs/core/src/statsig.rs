@@ -45,7 +45,9 @@ impl Config {
     }
 
     fn statsig_key(&self) -> Option<String> {
-        if !self.features.enabled(Feature::StatsigGates) {
+        if codex_login::profile_installation_enabled()
+            || !self.features.enabled(Feature::StatsigGates)
+        {
             return None;
         }
         option_env!("CODEX_BUNDLED_STATSIG_CLIENT_KEY")

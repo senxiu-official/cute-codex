@@ -91,6 +91,8 @@ async fn misalignment_retires_late_voice_handoff_before_it_starts_a_turn() -> Re
     test.codex
         .submit(Op::RealtimeConversationStart(ConversationStartParams {
             client_managed_handoffs: false,
+            disable_turn_handoffs: false,
+            disable_transcript_history: false,
             delegation_ack_filler: None,
             flush_transcript_tail_on_session_end: false,
             codex_responses_as_items: false,

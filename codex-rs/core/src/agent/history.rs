@@ -278,7 +278,8 @@ fn keep_forked_rollout_item(item: &RolloutItem, preserve_context_baselines: bool
             | ResponseItem::ContextCompaction { .. }
             | ResponseItem::Other => false,
         },
-        RolloutItem::RealtimeItem(_)
+        RolloutItem::ExternalInput(_)
+        | RolloutItem::RealtimeItem(_)
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
         | RolloutItem::RetainedContext(_)
@@ -383,6 +384,10 @@ pub(super) async fn prepare_forked_history(
 
     let parent_thread_id = *parent_thread_id;
     let parent_thread = state.get_thread(parent_thread_id).await?;
+    let parent_config = parent_thread.session.get_config().await;
+    crate::thread_manager::require_unpartitioned_history_lineage(
+        &parent_config.codex_home, state.thread_store.as_ref(), parent_thread_id,
+    ).await?;
     let (subagent_developer_instructions, parent_developer_instructions) = match (
         multi_agent_version,
         config

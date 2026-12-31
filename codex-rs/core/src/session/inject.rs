@@ -15,6 +15,7 @@ use codex_protocol::SessionId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::AgentMessageInputContent;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::InterAgentCommunication;
@@ -106,6 +107,85 @@ impl Session {
         Ok(())
     }
 
+    /// Install one ephemeral controller notice in the named active regular
+    /// turn. This never touches the thread's pending or persisted inputs.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "the active occurrence cannot change while recording its notice"
+    )]
+    pub(crate) async fn register_turn_notice(
+        &self,
+        expected_turn: &str,
+        notice_id: String,
+        text: String,
+    ) -> bool {
+        let runtime = self.external_input.lock().await;
+        if runtime
+            .as_ref()
+            .is_none_or(|r| r.paused || r.poisoned || r.maintenance.blocks_admission())
+        {
+            return false;
+        }
+        let active = self.active_turn.lock().await;
+        let Some(turn) = active.as_ref().filter(|turn| {
+            turn.finishing.is_none()
+                && turn.task.as_ref().is_some_and(|task| {
+                    task.kind == crate::state::TaskKind::Regular
+                        && task.turn_context.sub_id == expected_turn
+                })
+        }) else {
+            return false;
+        };
+        let mut state = turn.turn_state.lock().await;
+        if state.controller_notices.len() >= 32
+            && !state.controller_notices.contains_key(&notice_id)
+        {
+            return false;
+        }
+        state
+            .controller_notices
+            .entry(notice_id)
+            .or_insert(Some(text));
+        true
+    }
+
+    /// Take each notice for one sampling step. The ID continues to prevent
+    /// duplicates within this turn, including after its text has been taken.
+    /// An unread notice dies with the turn and never becomes pending input.
+    pub(super) async fn take_turn_notice_prompt_items(
+        &self,
+        expected_turn: &str,
+    ) -> Vec<ResponseItem> {
+        let state = {
+            let active = self.active_turn.lock().await;
+            let Some(turn) = active.as_ref().filter(|turn| {
+                turn.finishing.is_none()
+                    && turn
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.turn_context.sub_id == expected_turn)
+            }) else {
+                return Vec::new();
+            };
+            Arc::clone(&turn.turn_state)
+        };
+        let mut state = state.lock().await;
+        state
+            .controller_notices
+            .values_mut()
+            .filter_map(Option::take)
+            .map(|text| ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
+                id: None,
+                role: "developer".to_owned(),
+                content: vec![ContentItem::InputText { text }],
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            })
+            .collect()
+    }
+
     /// History injection can precede the first turn. Capture full initial context
     /// only when the thread has no reference context, including after compaction.
     pub(crate) async fn history_injection_context(
@@ -154,6 +234,15 @@ impl Session {
         &self,
         input: Vec<T>,
     ) -> Result<(), Vec<T>> {
+        // The runtime lock serializes queue insertion with checkpoint capture.
+        // Hooks may already own maintenance_input, so do not reacquire that fence.
+        let runtime = self.external_input.lock().await;
+        if runtime
+            .as_ref()
+            .is_some_and(|r| r.poisoned || r.maintenance.blocks_admission())
+        {
+            return Err(input);
+        }
         let mut active = self.active_turn.lock().await;
         match active.as_mut().filter(|turn| turn.finishing.is_none()) {
             Some(active_turn) => {
@@ -182,11 +271,18 @@ impl Session {
         &self,
         input: Vec<ResponseItem>,
     ) -> Result<(), Vec<ResponseItem>> {
+        let runtime = self.external_input.lock().await;
+        if runtime
+            .as_ref()
+            .is_some_and(|r| r.poisoned || r.maintenance.blocks_admission())
+        {
+            return Err(input);
+        }
         let mut active = self.active_turn.lock().await;
         let Some(active_turn) = active.as_mut() else {
             return Err(input);
         };
-        if active_turn.task.is_none() {
+        if active_turn.task.is_none() || active_turn.finishing.is_some() {
             return Err(input);
         }
         self.input_queue
@@ -218,8 +314,13 @@ impl Session {
             .map(Into::into)
             .map(|item| self.annotate_client_response_item(item))
             .collect::<Vec<_>>();
+        let runtime = self.external_input.lock().await;
+        let blocked = runtime
+            .as_ref()
+            .is_some_and(|r| r.poisoned || r.maintenance.blocks_admission());
         let mut active = self.active_turn.lock().await;
-        if turn_context.config.multi_agent_v2.disable_native_tools
+        if !blocked
+            && turn_context.config.multi_agent_v2.disable_native_tools
             && self
                 .input_queue
                 .try_enqueue_after_followup(&mut items)
@@ -227,7 +328,10 @@ impl Session {
         {
             return Ok(0);
         }
-        if let Some(active_turn) = active.as_mut().filter(|turn| turn.finishing.is_none()) {
+        if let Some(active_turn) = active
+            .as_mut()
+            .filter(|turn| !blocked && turn.finishing.is_none())
+        {
             self.input_queue
                 .extend_pending_input_and_notify_for_turn_state(
                     active_turn.turn_state.as_ref(),
@@ -241,6 +345,7 @@ impl Session {
         }
         let finishing = active.as_ref().and_then(|turn| turn.finishing.clone());
         drop(active);
+        drop(runtime);
         if let Some(finishing) = finishing {
             finishing.cancelled().await;
         }

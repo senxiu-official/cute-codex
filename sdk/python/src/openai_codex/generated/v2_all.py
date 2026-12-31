@@ -1531,6 +1531,141 @@ class ExternalAgentImportedConnectorSource(RootModel[Literal["remoteMcpServersCo
     root: Literal["remoteMcpServersConfig"]
 
 
+class ExternalInputAdmission(Enum):
+    queue = "queue"
+    exclusive_turn = "exclusive_turn"
+    stop_answer = "stop_answer"
+
+
+class ExternalInputDelivery(Enum):
+    after_turn = "after_turn"
+    passive = "passive"
+    soon = "soon"
+
+
+class ExternalInputDeliveryState(Enum):
+    unknown = "unknown"
+    pending = "pending"
+    context_persisted = "context_persisted"
+    conflict = "conflict"
+    retryable_error = "retryable_error"
+
+
+class ExternalInputHoldReason(Enum):
+    canonical_size_policy = "canonical_size_policy"
+    plan_mode = "plan_mode"
+    interrupted = "interrupted"
+    request_uncertain = "request_uncertain"
+    no_output = "no_output"
+    context_missing = "context_missing"
+    attachment_unavailable = "attachmentUnavailable"
+
+
+class ExternalInputImageOrigin(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    kind: str
+    message_id: Annotated[str, Field(alias="messageId")]
+    session_id: Annotated[str, Field(alias="sessionId")]
+
+
+class ExternalInputMaintenanceInterruptPhase(Enum):
+    interrupt_requested = "interruptRequested"
+    already_terminal = "alreadyTerminal"
+    terminal_observed = "terminalObserved"
+    abandoned = "abandoned"
+
+
+class ExternalInputMaintenanceTurnStatus(Enum):
+    completed = "completed"
+    failed = "failed"
+    interrupted = "interrupted"
+
+
+class ExternalInputMessageKey(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    message_id: Annotated[str, Field(alias="messageId")]
+    semantic_sha256: Annotated[str, Field(alias="semanticSha256")]
+
+
+class ExternalInputProcessingState(Enum):
+    none = "none"
+    pending = "pending"
+    claimed = "claimed"
+    output_observed = "output_observed"
+    held = "held"
+
+
+class ExternalInputProcessingStatus(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    attempt_id: Annotated[str | None, Field(alias="attemptId")] = None
+    reason: ExternalInputHoldReason | None = None
+    state: ExternalInputProcessingState
+
+
+class ExternalInputReceipt(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    message_id: Annotated[str, Field(alias="messageId")]
+    ordinal: Annotated[int, Field(ge=0)]
+    owner_id: Annotated[str, Field(alias="ownerId")]
+    receipt_id: Annotated[str, Field(alias="receiptId")]
+    response_item_id: Annotated[str, Field(alias="responseItemId")]
+    schema_: Annotated[str, Field(alias="schema")]
+    semantic_sha256: Annotated[str, Field(alias="semanticSha256")]
+    thread_id: Annotated[str, Field(alias="threadId")]
+    turn_id: Annotated[str, Field(alias="turnId")]
+
+
+class ExternalInputRetryDisposition(RootModel[Literal["released"]]):
+    root: Literal["released"]
+
+
+class ExternalInputSourceKind(Enum):
+    agent = "agent"
+    service = "service"
+
+
+class ExternalInputStatus(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    delivery_state: Annotated[ExternalInputDeliveryState, Field(alias="deliveryState")]
+    message_id: Annotated[str, Field(alias="messageId")]
+    processing: ExternalInputProcessingStatus
+    receipt: ExternalInputReceipt | None = None
+    semantic_sha256: Annotated[str, Field(alias="semanticSha256")]
+
+
+class ExternalInputStatusChangedNotification(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    message_id: Annotated[str, Field(alias="messageId")]
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class ExternalInputView(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    data: Any
+    schema_: Annotated[str, Field(alias="schema")]
+
+
 class FeedbackRequirements(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -3892,6 +4027,16 @@ class PluginsMigration(BaseModel):
     plugin_names: Annotated[list[str], Field(alias="pluginNames")]
 
 
+class PresentationFormat(Enum):
+    plain_text = "plainText"
+    markdown = "markdown"
+
+
+class PresentationReferenceKind(Enum):
+    external_input = "externalInput"
+    mcp_invocation = "mcpInvocation"
+
+
 class ProcessExitedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -4739,6 +4884,18 @@ class SandboxWorkspaceWrite(BaseModel):
     writable_roots: list[str] | None = []
 
 
+class SavedImage(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    byte_size: Annotated[int, Field(alias="byteSize", ge=0)]
+    height: Annotated[int, Field(ge=0)]
+    mime_type: Annotated[str, Field(alias="mimeType")]
+    saved_path: Annotated[str, Field(alias="savedPath")]
+    sha256: str
+    width: Annotated[int, Field(ge=0)]
+
+
 class DailyScheduledTaskSchedule(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -4808,6 +4965,24 @@ class ServerDiagnosticsProcess(BaseModel):
         None
     )
     resident_memory_bytes: Annotated[int | None, Field(alias="residentMemoryBytes", ge=0)] = None
+
+
+class ThreadExternalInputStatusChangedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["thread/externalInput/statusChanged"],
+        Field(title="Thread/externalInput/statusChangedNotificationMethod"),
+    ]
+    params: ExternalInputStatusChangedNotification
 
 
 class ProjectChangedServerNotification(BaseModel):
@@ -7116,6 +7291,24 @@ class ToolExposureSurface(Enum):
     direct = "direct"
 
 
+class ToolGateHeldCall(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    call_id: Annotated[str, Field(alias="callId")]
+    since_ms: Annotated[int, Field(alias="sinceMs")]
+    thread_id: Annotated[
+        str,
+        Field(
+            alias="threadId",
+            description="The thread the call belongs to: the bound thread or one of its sub-agent threads (they wait on the root's gate).",
+        ),
+    ]
+    tool: str
+    turn_id: Annotated[str, Field(alias="turnId")]
+
+
 class TrustedContacts(Enum):
     check = "check"
     skip = "skip"
@@ -8928,11 +9121,21 @@ class FileIdContentItem(BaseModel):
     file_id: str
 
 
+class SavedImageContentItem(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    detail: ImageDetail | None = None
+    type: Annotated[Literal["input_image"], Field(title="InputImageContentItemType")]
+    saved_image: SavedImage
+
+
 class ContentItem(
     RootModel[
         InputTextContentItem
         | InputImageContentItem
         | FileIdContentItem
+        | SavedImageContentItem
         | InputAudioContentItem
         | FileIdContentItem1
         | OutputTextContentItem
@@ -8942,6 +9145,7 @@ class ContentItem(
         InputTextContentItem
         | InputImageContentItem
         | FileIdContentItem
+        | SavedImageContentItem
         | InputAudioContentItem
         | FileIdContentItem1
         | OutputTextContentItem
@@ -9065,6 +9269,28 @@ class ExternalAgentImportedConnectorCandidate(BaseModel):
     source: ExternalAgentImportedConnectorSource
 
 
+class ExternalInputImage(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    attachment_ref: Annotated[str, Field(alias="attachmentRef")]
+    local_path: Annotated[str, Field(alias="localPath")]
+    mime: str
+    origin: ExternalInputImageOrigin
+    sha256: str
+    size: Annotated[int, Field(ge=0)]
+
+
+class ExternalInputSource(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    id: str
+    kind: ExternalInputSourceKind
+
+
 class FeedbackSaveParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9175,11 +9401,23 @@ class FileIdFunctionCallOutputContentItem(BaseModel):
     file_id: str
 
 
+class SavedImageFunctionCallOutputContentItem(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    detail: ImageDetail | None = None
+    type: Annotated[
+        Literal["input_image"], Field(title="InputImageFunctionCallOutputContentItemType")
+    ]
+    saved_image: SavedImage
+
+
 class FunctionCallOutputContentItem(
     RootModel[
         InputTextFunctionCallOutputContentItem
         | InputImageFunctionCallOutputContentItem
         | FileIdFunctionCallOutputContentItem
+        | SavedImageFunctionCallOutputContentItem
         | InputAudioFunctionCallOutputContentItem
         | FileIdFunctionCallOutputContentItem1
         | EncryptedContentFunctionCallOutputContentItem
@@ -9189,6 +9427,7 @@ class FunctionCallOutputContentItem(
         InputTextFunctionCallOutputContentItem
         | InputImageFunctionCallOutputContentItem
         | FileIdFunctionCallOutputContentItem
+        | SavedImageFunctionCallOutputContentItem
         | InputAudioFunctionCallOutputContentItem
         | FileIdFunctionCallOutputContentItem1
         | EncryptedContentFunctionCallOutputContentItem,
@@ -9999,6 +10238,15 @@ class OverriddenMetadata(BaseModel):
     overriding_layer: Annotated[ConfigLayerMetadata, Field(alias="overridingLayer")]
 
 
+class OwnerInput(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    client_user_message_id: Annotated[str, Field(alias="clientUserMessageId")]
+    input: list[UserInput]
+
+
 class PermissionProfileListResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -10047,6 +10295,15 @@ class PluginShareUpdateTargetsResponse(BaseModel):
     )
     discoverability: PluginShareDiscoverability
     principals: list[PluginSharePrincipal]
+
+
+class PresentationReference(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    id: str
+    kind: PresentationReferenceKind
 
 
 class ProcessOutputDeltaNotification(BaseModel):
@@ -11818,6 +12075,14 @@ class ThreadTokenUsage(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    compaction_count: Annotated[
+        int | None,
+        Field(
+            alias="compactionCount",
+            description="Number of completed auto-compact windows. Absent for runtimes that do not provide an authoritative count.",
+            ge=0,
+        ),
+    ] = None
     last: TokenUsageBreakdown
     model_context_window: Annotated[int | None, Field(alias="modelContextWindow")] = None
     total: TokenUsageBreakdown
@@ -11932,6 +12197,16 @@ class ThreadUsage(BaseModel):
     thread_id: Annotated[str, Field(alias="threadId")]
 
 
+class ToolGateChangedNotification(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    held: bool
+    thread_id: Annotated[str, Field(alias="threadId")]
+    waiting: list[ToolGateHeldCall]
+
+
 class ToolsV2(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11970,22 +12245,6 @@ class TurnPlanUpdatedNotification(BaseModel):
     plan: list[TurnPlanStep]
     thread_id: Annotated[str, Field(alias="threadId")]
     turn_id: Annotated[str, Field(alias="turnId")]
-
-
-class TurnSteerParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    client_user_message_id: Annotated[str | None, Field(alias="clientUserMessageId")] = None
-    expected_turn_id: Annotated[
-        str,
-        Field(
-            alias="expectedTurnId",
-            description="Required active turn id precondition. The request fails when it does not match the currently active turn.",
-        ),
-    ]
-    input: list[UserInput]
-    thread_id: Annotated[str, Field(alias="threadId")]
 
 
 class WindowsSandboxSetupCompletedNotification(BaseModel):
@@ -12198,15 +12457,6 @@ class PluginShareUpdateTargetsRequest(BaseModel):
         Field(title="Plugin/share/updateTargetsRequestMethod"),
     ]
     params: PluginShareUpdateTargetsParams
-
-
-class TurnSteerRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: RequestId
-    method: Annotated[Literal["turn/steer"], Field(title="Turn/steerRequestMethod")]
-    params: TurnSteerParams
 
 
 class ReviewStartRequest(BaseModel):
@@ -12470,6 +12720,19 @@ class ExternalAgentConfigMigrationItem(BaseModel):
     item_type: Annotated[ExternalAgentConfigMigrationItemType, Field(alias="itemType")]
 
 
+class ExternalInputMessage(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    delivery: ExternalInputDelivery
+    id: str
+    images: list[ExternalInputImage] | None = None
+    source: ExternalInputSource
+    text: str
+    type: str
+
+
 class FileChangePatchUpdatedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -12688,6 +12951,42 @@ class PluginSummary(BaseModel):
     ] = None
 
 
+class Presentation(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    body: str | None = ""
+    format: PresentationFormat
+    id: str
+    references: list[PresentationReference]
+    source: ExternalInputSource
+    title: str | None = ""
+
+
+class PresentationAppended(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    origin_thread_id: Annotated[str, Field(alias="originThreadId")]
+    owner_id: Annotated[str, Field(alias="ownerId")]
+    presentation: Presentation
+    receipt_id: Annotated[str, Field(alias="receiptId")]
+    semantic_sha256: Annotated[str, Field(alias="semanticSha256")]
+    version: Annotated[int, Field(ge=0)]
+
+
+class PresentationAppendedNotification(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    item: PresentationAppended
+    position: Annotated[int, Field(ge=0)]
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
 class RateLimitSnapshot(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -12841,6 +13140,41 @@ class ThreadGoalUpdatedServerNotification(BaseModel):
         Literal["thread/goal/updated"], Field(title="Thread/goal/updatedNotificationMethod")
     ]
     params: ThreadGoalUpdatedNotification
+
+
+class ThreadPresentationAppendedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["thread/presentation/appended"],
+        Field(title="Thread/presentation/appendedNotificationMethod"),
+    ]
+    params: PresentationAppendedNotification
+
+
+class ThreadToolGateChangedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["thread/toolGate/changed"], Field(title="Thread/toolGate/changedNotificationMethod")
+    ]
+    params: ToolGateChangedNotification
 
 
 class ThreadSettingsUpdatedServerNotification(BaseModel):
@@ -13086,6 +13420,9 @@ class FunctionCallOutputThreadItem(BaseModel):
             description="Unix timestamp in milliseconds when the item completed, if recorded.",
         ),
     ] = None
+    external_input_view: Annotated[ExternalInputView | None, Field(alias="externalInputView")] = (
+        None
+    )
     id: str
     name: str
     namespace: str | None = None
@@ -13224,6 +13561,15 @@ class ThreadRealtimeEntry(BaseModel):
     position: Annotated[int, Field(ge=0)]
 
 
+class PresentationThreadTimelineEntry(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    item: PresentationAppended
+    position: Annotated[int, Field(ge=0)]
+    type: Annotated[Literal["presentation"], Field(title="PresentationThreadTimelineEntryType")]
+
+
 class ItemThreadTimelineEntry(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -13250,14 +13596,16 @@ class TurnCompletedThreadTimelineEntry(BaseModel):
 
 class ThreadTimelineEntry(
     RootModel[
-        ItemThreadTimelineEntry
+        PresentationThreadTimelineEntry
+        | ItemThreadTimelineEntry
         | RealtimeThreadTimelineEntry
         | TurnStartedThreadTimelineEntry
         | TurnCompletedThreadTimelineEntry
     ]
 ):
     root: Annotated[
-        ItemThreadTimelineEntry
+        PresentationThreadTimelineEntry
+        | ItemThreadTimelineEntry
         | RealtimeThreadTimelineEntry
         | TurnStartedThreadTimelineEntry
         | TurnCompletedThreadTimelineEntry,
@@ -13645,6 +13993,20 @@ class ExternalAgentConfigImportParams(BaseModel):
         str | None,
         Field(description="Optional identifier for the product that initiated the import."),
     ] = None
+
+
+class ExternalInputEnvelope(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    message: ExternalInputMessage
+    owner_id: Annotated[str, Field(alias="ownerId")]
+    runtime_generation: Annotated[int, Field(alias="runtimeGeneration", ge=0)]
+    semantic_sha256: Annotated[str, Field(alias="semanticSha256")]
+    thread_id: Annotated[str, Field(alias="threadId")]
+    version: Annotated[int, Field(ge=0)]
+    view: ExternalInputView | None = None
 
 
 class GetAccountRateLimitsResponse(BaseModel):
@@ -14360,6 +14722,20 @@ class TurnStartParams(BaseModel):
             description="Optional JSON Schema used to constrain the final assistant message for this turn.",
         ),
     ] = None
+    owner_carries: Annotated[
+        list[ExternalInputEnvelope] | None,
+        Field(
+            alias="ownerCarries",
+            description="Canonical external items consumed only with this owner input. Never pre-submit these.",
+        ),
+    ] = None
+    owner_inputs: Annotated[
+        list[OwnerInput] | None,
+        Field(
+            alias="ownerInputs",
+            description="Ordered owner prefix, excluding the ordinary carrier. Even [] requests ownerInputBatch v1: one idle turn containing every original identity.",
+        ),
+    ] = None
     parent_turn_id: Annotated[
         str | None,
         Field(
@@ -14416,6 +14792,29 @@ class TurnStartParams(BaseModel):
     ] = None
 
 
+class TurnSteerParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_user_message_id: Annotated[str | None, Field(alias="clientUserMessageId")] = None
+    expected_turn_id: Annotated[
+        str,
+        Field(
+            alias="expectedTurnId",
+            description="Required active turn id precondition. The request fails when it does not match the currently active turn.",
+        ),
+    ]
+    input: list[UserInput]
+    owner_carries: Annotated[
+        list[ExternalInputEnvelope] | None,
+        Field(
+            alias="ownerCarries",
+            description="Canonical external items consumed only with this owner input. Never pre-submit these.",
+        ),
+    ] = None
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
 class TurnStartRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -14423,6 +14822,15 @@ class TurnStartRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["turn/start"], Field(title="Turn/startRequestMethod")]
     params: TurnStartParams
+
+
+class TurnSteerRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["turn/steer"], Field(title="Turn/steerRequestMethod")]
+    params: TurnSteerParams
 
 
 class ExternalAgentConfigImportRequest(BaseModel):
@@ -14891,6 +15299,9 @@ class ServerNotification(
         | ThreadGoalUpdatedServerNotification
         | ThreadPredictionUpdatedServerNotification
         | ThreadGoalClearedServerNotification
+        | ThreadPresentationAppendedServerNotification
+        | ThreadExternalInputStatusChangedServerNotification
+        | ThreadToolGateChangedServerNotification
         | ThreadQueueChangedServerNotification
         | ProjectChangedServerNotification
         | ThreadProjectUpdatedServerNotification
@@ -14982,6 +15393,9 @@ class ServerNotification(
         | ThreadGoalUpdatedServerNotification
         | ThreadPredictionUpdatedServerNotification
         | ThreadGoalClearedServerNotification
+        | ThreadPresentationAppendedServerNotification
+        | ThreadExternalInputStatusChangedServerNotification
+        | ThreadToolGateChangedServerNotification
         | ThreadQueueChangedServerNotification
         | ProjectChangedServerNotification
         | ThreadProjectUpdatedServerNotification

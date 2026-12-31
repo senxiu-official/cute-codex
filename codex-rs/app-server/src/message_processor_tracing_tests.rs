@@ -264,6 +264,7 @@ pub(super) async fn build_test_processor(
         analytics_events_client.clone(),
     ));
     let processor = Arc::new(MessageProcessor::new(MessageProcessorArgs {
+        external_input_binding: None,
         cloud_skill_provider: None,
         outgoing,
         analytics_events_client,
@@ -682,6 +683,8 @@ async fn turn_start_jsonrpc_span_parents_core_turn_spans() -> Result<()> {
             ClientRequest::TurnStart {
                 request_id: RequestId::Integer(3),
                 params: TurnStartParams {
+                    owner_inputs: None,
+                    owner_carries: None,
                     disabled_plugin_ids: None,
                     environments: None,
                     thread_id,

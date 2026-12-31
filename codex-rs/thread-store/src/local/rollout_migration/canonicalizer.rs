@@ -54,6 +54,7 @@ pub(super) struct LegacyRolloutCanonicalizer {
     active_turn: Option<ActiveTurn>,
     known_turn_ids: HashSet<String>,
     reasoning: Option<ReasoningItem>,
+    text_echo: codex_app_server_protocol::TextEcho,
 }
 
 impl LegacyRolloutCanonicalizer {
@@ -68,6 +69,7 @@ impl LegacyRolloutCanonicalizer {
             active_turn: None,
             known_turn_ids: HashSet::new(),
             reasoning: None,
+            text_echo: Default::default(),
         }
     }
 
@@ -114,6 +116,13 @@ impl LegacyRolloutCanonicalizer {
         let timestamp = line.timestamp;
         let bytes_before = self.bytes_written;
         let item = line.item;
+        // Use the same canonical/legacy pairing as the pre-migration timeline.
+        if item
+            .event_msg()
+            .is_some_and(|event| self.text_echo.observe(event))
+        {
+            return Ok(0);
+        }
         match item {
             RolloutItem::SessionMeta(_) => return Ok(0),
             RolloutItem::ResponseItem(response) => {
@@ -247,14 +256,17 @@ impl LegacyRolloutCanonicalizer {
             }
             RolloutItem::EventMsg {
                 event: EventMsg::ItemCompleted(mut event),
-                ..
+                metadata,
             } => {
                 event.thread_id = self.thread_id;
                 self.reasoning = None;
                 self.write_item(
                     writer,
                     &timestamp,
-                    RolloutItem::EventMsg(EventMsg::ItemCompleted(event)),
+                    RolloutItem::EventMsg {
+                        event: EventMsg::ItemCompleted(event),
+                        metadata,
+                    },
                 )
                 .await?;
             }
@@ -312,6 +324,7 @@ impl LegacyRolloutCanonicalizer {
             | RolloutItem::TurnContext(_)
             | RolloutItem::DynamicToolsUpdated { .. }
             | RolloutItem::TokenUsageRecord(_)
+            | RolloutItem::ExternalInput(_)
             | RolloutItem::RealtimeItem(_)
             | RolloutItem::RetainedContext(_)
             | RolloutItem::SecurityRiskScore(_)
@@ -490,11 +503,28 @@ impl LegacyRolloutCanonicalizer {
         timestamp: &str,
         item: RolloutItem,
     ) -> ThreadStoreResult<()> {
-        let item = match codex_rollout::persisted_rollout_item(&item, ThreadHistoryMode::Paginated)
-        {
-            Some(Cow::Borrowed(_)) => item,
-            Some(Cow::Owned(item)) => item,
-            None => return Ok(()),
+        // Migrating a saved MCP completion must retain its original arguments, errors,
+        // and widget identity. The live writer's size limits apply at capture time.
+        let item = if matches!(
+            &item,
+            RolloutItem::EventMsg {
+                event: EventMsg::ItemCompleted(ItemCompletedEvent {
+                    item: TurnItem::McpToolCall(_),
+                    ..
+                }),
+                ..
+            }
+        ) {
+            item
+        } else {
+            match codex_rollout::persisted_rollout_item_for_write(
+                &item,
+                ThreadHistoryMode::Paginated,
+            ) {
+                Some(Cow::Borrowed(_)) => item,
+                Some(Cow::Owned(item)) => item,
+                None => return Ok(()),
+            }
         };
         let mut bytes = serde_json::to_vec(&RolloutLine {
             timestamp: timestamp.to_string(),
